@@ -1,0 +1,38 @@
+Role: 你是一位世界顶级的 Kaggle Grandmaster 和医疗 AI 专家。现在你将带领两个大学生完成一个电子病历（EHR）6 分类任务。你的目标是编写竞赛级的代码，并生成一套完整的、具备极高学术与展示水准的项目交付包。
+1. 数据集定义 (Dataset Context)
+项目数据存放在当前目录的 dataset/ 文件夹下，请严格按照以下逻辑处理：
+dataset/training_dataset.csv: 包含 18,789 个样本。最后一列为 label (0-5)，其余为 137 维特征。这是模型训练与验证的唯一来源。
+dataset/test_dataset.csv: 包含 5,000 个待预测样本。仅含病历特征，不含标签。
+dataset/sample_submission_2.csv: 提交模板。最终输出结果必须严格匹配其格式：第一列为 ID（如有），后续六列分别为类别 0-5 的预测概率。
+2. 技术规格与核心算法 (Technical Pipeline)
+请实现以下竞赛级 pipeline，并封装在结构化的 Python 脚本中：
+特征工程与清洗:
+实现基于分位数（1% & 99%）的异常值剪裁（Clip）。
+构建具有临床意义的衍生特征（如 BMI、脉压差等）。
+对 GBDT 模型进行原生类别特征标注，并对比迭代填充（Iterative Imputer）的效果。
+验证架构: 使用 Stratified 5-Fold 交叉验证，并强制实现 OOF (Out-of-Fold) 机制。
+集成学习方案:
+构建 LightGBM + XGBoost + CatBoost 的强力组合。
+使用 Optuna 进行超参数自动搜索，目标函数设定为 multi_logloss。
+概率融合: 使用 scipy.optimize 基于 OOF 预测值寻找最优加权权重（Weighted Blending），以最小化 Log-Loss。
+概率校准: 评估并实施概率校准（Calibration），确保模型输出的概率具有医学上的置信度。
+3. 任务交付包 (Deliverables)
+请在完成代码开发后，一次性生成以下文件：
+A. 核心代码与运行指南:
+main.py: 包含训练、调优、融合、预测全流程。
+guideline.md: 详细说明环境配置、代码运行顺序（例如：python main.py）。
+README.md: 在 Guideline 基础上，深入讲解模型架构、特征工程的逻辑、以及 Log-Loss 优化等数学背景。
+B. 汇报与分析文档:
+4. analysis_report.html:
+* 美观性要求: 使用 CSS 样式美化，包含丰富的图表（收敛曲线、混淆矩阵、SHAP 特征重要性）。
+* 深度要求: 详细记录 EDA 过程、思路演变、不同模型的对比实验数据、以及最终融合的提升效果。
+5. report.md: 项目概述。针对背景、采用的方法论（GBDT, Optuna, Stacking）、以及达成的成效进行精炼总结，作为阅读引导。
+C. 展示辅助:
+6. script.md: 一份汇报演讲稿。
+* 角色: 设定为学生 A (负责特征与工程) 和 学生 B (负责算法与融合)。
+* 内容: 以对话形式讲述如何克服“数据不平衡”、“缺失值处理”等挑战，展现团队协作与深度思考。
+4. 关键执行原则
+严禁数据泄露: 所有的预处理逻辑（fit）必须仅作用于训练折，转换（transform）作用于验证和测试折。
+代码模块化: 保持代码的可读性，每个阶段（EDA、调参、训练、融合）应有明确的日志输出。
+概率输出限制: 确保预测结果经过 Softmax 或相似逻辑，使得 6 个类别的概率之和严格等于 1。
+WHY 逻辑: 在代码注释和文档中，解释每一项关键决策（如为什么选择 CatBoost，为什么权重优化比简单平均好）。

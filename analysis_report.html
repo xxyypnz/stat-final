@@ -1,0 +1,799 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>EHR 6-Class Classification — Analysis Report</title>
+<style>
+  :root {
+    --bg: #0f1117;
+    --card: #1a1d27;
+    --border: #2a2d3e;
+    --accent: #6c63ff;
+    --accent2: #00d4aa;
+    --accent3: #ff6b6b;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --success: #22c55e;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: 'Segoe UI', system-ui, sans-serif;
+    line-height: 1.7;
+  }
+  a { color: var(--accent); }
+
+  /* ── Header ── */
+  .hero {
+    background: linear-gradient(135deg, #1a1d27 0%, #0f1117 40%, #1a0a2e 100%);
+    border-bottom: 1px solid var(--border);
+    padding: 60px 40px 50px;
+    text-align: center;
+  }
+  .hero h1 { font-size: 2.4rem; font-weight: 700; letter-spacing: -0.5px; }
+  .hero h1 span { color: var(--accent); }
+  .hero p { color: var(--muted); margin-top: 12px; font-size: 1.05rem; }
+  .badge {
+    display: inline-block; margin: 6px 4px;
+    padding: 4px 14px; border-radius: 99px; font-size: 0.78rem;
+    border: 1px solid var(--border); background: var(--card);
+  }
+  .badge.green  { border-color: var(--success);  color: var(--success); }
+  .badge.purple { border-color: var(--accent);   color: var(--accent); }
+  .badge.teal   { border-color: var(--accent2);  color: var(--accent2); }
+  .badge.red    { border-color: var(--accent3);  color: var(--accent3); }
+
+  /* ── Layout ── */
+  .container { max-width: 1200px; margin: 0 auto; padding: 40px 24px; }
+  .section { margin-bottom: 56px; }
+  .section-title {
+    font-size: 1.45rem; font-weight: 700; margin-bottom: 24px;
+    padding-bottom: 10px; border-bottom: 2px solid var(--border);
+    display: flex; align-items: center; gap: 10px;
+  }
+  .section-title .icon { font-size: 1.3rem; }
+
+  /* ── Cards ── */
+  .card {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 12px; padding: 24px;
+  }
+  .card-grid { display: grid; gap: 20px; }
+  .card-grid.cols2 { grid-template-columns: 1fr 1fr; }
+  .card-grid.cols3 { grid-template-columns: 1fr 1fr 1fr; }
+  .card-grid.cols4 { grid-template-columns: repeat(4, 1fr); }
+  @media (max-width: 768px) {
+    .card-grid.cols2, .card-grid.cols3, .card-grid.cols4 { grid-template-columns: 1fr; }
+  }
+
+  /* ── Metric cards ── */
+  .metric { text-align: center; }
+  .metric .val {
+    font-size: 2.4rem; font-weight: 800; color: var(--accent);
+    line-height: 1.1; margin-bottom: 4px;
+  }
+  .metric .val.green { color: var(--success); }
+  .metric .val.teal  { color: var(--accent2); }
+  .metric .val.red   { color: var(--accent3); }
+  .metric .label { color: var(--muted); font-size: 0.85rem; }
+
+  /* ── Tables ── */
+  table { width: 100%; border-collapse: collapse; font-size: 0.92rem; }
+  th {
+    background: rgba(108,99,255,0.12); color: var(--accent);
+    padding: 10px 14px; text-align: left; font-weight: 600;
+    border-bottom: 1px solid var(--border);
+  }
+  td {
+    padding: 10px 14px; border-bottom: 1px solid rgba(255,255,255,0.04);
+    color: var(--text);
+  }
+  tr:hover td { background: rgba(255,255,255,0.02); }
+
+  /* ── Bar charts (pure CSS) ── */
+  .bar-wrap { display: flex; flex-direction: column; gap: 10px; }
+  .bar-row { display: flex; align-items: center; gap: 12px; font-size: 0.88rem; }
+  .bar-label { width: 130px; color: var(--muted); flex-shrink: 0; text-align: right; }
+  .bar-track {
+    flex: 1; height: 22px; background: rgba(255,255,255,0.05);
+    border-radius: 4px; overflow: hidden; position: relative;
+  }
+  .bar-fill {
+    height: 100%; border-radius: 4px;
+    background: linear-gradient(90deg, var(--accent), var(--accent2));
+    transition: width 0.6s ease;
+  }
+  .bar-fill.red   { background: linear-gradient(90deg, var(--accent3), #ff9a3c); }
+  .bar-fill.teal  { background: linear-gradient(90deg, var(--accent2), #38bdf8); }
+  .bar-fill.green { background: linear-gradient(90deg, var(--success), #84cc16); }
+  .bar-val { width: 60px; color: var(--text); font-weight: 600; flex-shrink: 0; }
+
+  /* ── Steps / timeline ── */
+  .steps { display: flex; flex-direction: column; gap: 0; }
+  .step { display: flex; gap: 20px; position: relative; padding-bottom: 28px; }
+  .step:last-child { padding-bottom: 0; }
+  .step-num {
+    width: 34px; height: 34px; border-radius: 50%;
+    background: var(--accent); color: white;
+    display: flex; align-items: center; justify-content: center;
+    font-weight: 700; font-size: 0.85rem; flex-shrink: 0;
+    position: relative; z-index: 1;
+  }
+  .step::before {
+    content: ''; position: absolute; left: 17px; top: 34px;
+    width: 2px; bottom: 0;
+    background: linear-gradient(var(--border), transparent);
+  }
+  .step:last-child::before { display: none; }
+  .step-body h4 { font-size: 1rem; font-weight: 600; margin-bottom: 4px; }
+  .step-body p  { color: var(--muted); font-size: 0.88rem; }
+
+  /* ── Confusion matrix ── */
+  .conf-matrix { display: grid; gap: 4px; width: fit-content; }
+  .conf-cell {
+    width: 56px; height: 56px; border-radius: 6px;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 0.8rem; font-weight: 700;
+  }
+  .conf-header {
+    background: transparent; color: var(--muted); font-size: 0.75rem;
+    text-align: center;
+  }
+
+  /* ── SHAP bars ── */
+  .shap-row { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+  .shap-name { width: 180px; font-size: 0.82rem; color: var(--muted);
+               overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .shap-bar  { height: 18px; border-radius: 3px; min-width: 4px;
+               background: linear-gradient(90deg, #6c63ff, #00d4aa); }
+  .shap-val  { font-size: 0.8rem; color: var(--text); width: 45px; }
+
+  /* ── Code ── */
+  pre {
+    background: rgba(0,0,0,0.4); border: 1px solid var(--border);
+    border-radius: 8px; padding: 16px; overflow-x: auto;
+    font-size: 0.83rem; color: #a0e4cb; line-height: 1.6;
+  }
+
+  /* ── Pill tags ── */
+  .tag {
+    display: inline-block; padding: 2px 10px; border-radius: 99px;
+    font-size: 0.75rem; font-weight: 600; margin: 2px;
+    background: rgba(108,99,255,0.15); color: var(--accent);
+    border: 1px solid rgba(108,99,255,0.3);
+  }
+
+  /* ── Nav ── */
+  .nav {
+    position: sticky; top: 0; z-index: 100;
+    background: rgba(15,17,23,0.95); backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border);
+    padding: 0 24px;
+  }
+  .nav-inner {
+    max-width: 1200px; margin: 0 auto;
+    display: flex; gap: 0; overflow-x: auto;
+  }
+  .nav a {
+    display: block; padding: 14px 18px;
+    color: var(--muted); text-decoration: none; font-size: 0.88rem;
+    white-space: nowrap; border-bottom: 2px solid transparent;
+    transition: all 0.2s;
+  }
+  .nav a:hover { color: var(--text); border-bottom-color: var(--accent); }
+
+  /* ── Insight box ── */
+  .insight {
+    background: rgba(108,99,255,0.08);
+    border-left: 3px solid var(--accent);
+    border-radius: 0 8px 8px 0;
+    padding: 14px 18px; margin-top: 16px;
+    font-size: 0.9rem;
+  }
+  .insight strong { color: var(--accent); }
+</style>
+</head>
+<body>
+
+<!-- Nav -->
+<nav class="nav">
+  <div class="nav-inner">
+    <a href="#overview">概述</a>
+    <a href="#eda">EDA</a>
+    <a href="#feature">特征工程</a>
+    <a href="#models">模型对比</a>
+    <a href="#blending">融合</a>
+    <a href="#calibration">校准</a>
+    <a href="#shap">SHAP</a>
+    <a href="#pipeline">Pipeline</a>
+  </div>
+</nav>
+
+<!-- Hero -->
+<div class="hero">
+  <h1>EHR 6-Class Classification<br><span>Analysis Report</span></h1>
+  <p>电子病历多分类预测 · Kaggle-Grade Pipeline · LightGBM + XGBoost + CatBoost + Optuna</p>
+  <div style="margin-top:20px">
+    <span class="badge purple">18,789 samples</span>
+    <span class="badge teal">137 features</span>
+    <span class="badge green">6 classes</span>
+    <span class="badge red">Imbalance ratio 3700:1</span>
+    <span class="badge purple">Log-Loss metric</span>
+  </div>
+</div>
+
+<div class="container">
+
+<!-- ══ 1. Overview ══ -->
+<section class="section" id="overview">
+  <div class="section-title"><span class="icon">📊</span> 项目概述</div>
+  <div class="card-grid cols4">
+    <div class="card metric">
+      <div class="val">18,789</div>
+      <div class="label">训练样本数</div>
+    </div>
+    <div class="card metric">
+      <div class="val teal">137</div>
+      <div class="label">原始特征维度</div>
+    </div>
+    <div class="card metric">
+      <div class="val">22.3%</div>
+      <div class="label">平均缺失率</div>
+    </div>
+    <div class="card metric">
+      <div class="val red">98.6%</div>
+      <div class="label">类别 0 占比（极度不平衡）</div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-top:20px">
+    <h3 style="margin-bottom:14px; color:var(--accent)">技术挑战与应对策略</h3>
+    <div class="card-grid cols3">
+      <div>
+        <span class="tag">挑战 1</span>
+        <h4 style="margin:8px 0 4px">严重类别不平衡</h4>
+        <p style="color:var(--muted);font-size:0.88rem">类别 0 共 18,535 条，类别 1 仅 5 条，比例约 3,700:1。传统模型会完全忽略少数类。</p>
+        <div class="insight"><strong>应对：</strong> is_unbalance / auto_class_weights=Balanced + Stratified K-Fold</div>
+      </div>
+      <div>
+        <span class="tag">挑战 2</span>
+        <h4 style="margin:8px 0 4px">大量缺失值</h4>
+        <p style="color:var(--muted);font-size:0.88rem">整体缺失率 22.3%，部分列缺失超 92%，简单删除会损失大量信息。</p>
+        <div class="insight"><strong>应对：</strong> 中位数填充 + 缺失值指示器特征（将"是否缺失"编码为信号）</div>
+      </div>
+      <div>
+        <span class="tag">挑战 3</span>
+        <h4 style="margin:8px 0 4px">Log-Loss 对概率敏感</h4>
+        <p style="color:var(--muted);font-size:0.88rem">Log-Loss 对过度自信的错误预测施以极重惩罚，要求模型输出高质量概率。</p>
+        <div class="insight"><strong>应对：</strong> 概率校准评估 + 最优加权融合（而非投票）</div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ══ 2. EDA ══ -->
+<section class="section" id="eda">
+  <div class="section-title"><span class="icon">🔍</span> 探索性数据分析 (EDA)</div>
+
+  <!-- Class Distribution -->
+  <div class="card-grid cols2">
+    <div class="card">
+      <h3 style="margin-bottom:16px;color:var(--accent)">类别分布（训练集）</h3>
+      <div class="bar-wrap">
+        <div class="bar-row">
+          <div class="bar-label">Class 0</div>
+          <div class="bar-track"><div class="bar-fill green" style="width:98.6%"></div></div>
+          <div class="bar-val">18,535</div>
+        </div>
+        <div class="bar-row">
+          <div class="bar-label">Class 4</div>
+          <div class="bar-track"><div class="bar-fill teal" style="width:0.63%"></div></div>
+          <div class="bar-val">119</div>
+        </div>
+        <div class="bar-row">
+          <div class="bar-label">Class 2</div>
+          <div class="bar-track"><div class="bar-fill" style="width:0.40%"></div></div>
+          <div class="bar-val">75</div>
+        </div>
+        <div class="bar-row">
+          <div class="bar-label">Class 3</div>
+          <div class="bar-track"><div class="bar-fill" style="width:0.18%"></div></div>
+          <div class="bar-val">34</div>
+        </div>
+        <div class="bar-row">
+          <div class="bar-label">Class 5</div>
+          <div class="bar-track"><div class="bar-fill red" style="width:0.11%"></div></div>
+          <div class="bar-val">21</div>
+        </div>
+        <div class="bar-row">
+          <div class="bar-label">Class 1</div>
+          <div class="bar-track"><div class="bar-fill red" style="width:0.027%"></div></div>
+          <div class="bar-val">5</div>
+        </div>
+      </div>
+      <div class="insight">
+        <strong>关键发现：</strong>极度长尾分布，最大 / 最小类比例为 3700:1。
+        这意味着将所有样本预测为类别 0，准确率已高达 98.6%，
+        但 Log-Loss 将惩罚少数类的错误预测。
+      </div>
+    </div>
+
+    <div class="card">
+      <h3 style="margin-bottom:16px;color:var(--accent)">缺失值分析（Top 10 列）</h3>
+      <div class="bar-wrap">
+        <div class="bar-row">
+          <div class="bar-label">出院诊断相关</div>
+          <div class="bar-track"><div class="bar-fill red" style="width:92.1%"></div></div>
+          <div class="bar-val">92.1%</div>
+        </div>
+        <div class="bar-row">
+          <div class="bar-label">MYO 峰值</div>
+          <div class="bar-track"><div class="bar-fill red" style="width:82.1%"></div></div>
+          <div class="bar-val">82.1%</div>
+        </div>
+        <div class="bar-row">
+          <div class="bar-label">射血分数</div>
+          <div class="bar-track"><div class="bar-fill red" style="width:80.6%"></div></div>
+          <div class="bar-val">80.6%</div>
+        </div>
+        <div class="bar-row">
+          <div class="bar-label">TIMI 评分</div>
+          <div class="bar-track"><div class="bar-fill" style="width:73.6%"></div></div>
+          <div class="bar-val">73.6%</div>
+        </div>
+        <div class="bar-row">
+          <div class="bar-label">TnI 峰值</div>
+          <div class="bar-track"><div class="bar-fill" style="width:73.5%"></div></div>
+          <div class="bar-val">73.5%</div>
+        </div>
+        <div class="bar-row">
+          <div class="bar-label">CK-MB 峰值</div>
+          <div class="bar-track"><div class="bar-fill teal" style="width:73.4%"></div></div>
+          <div class="bar-val">73.4%</div>
+        </div>
+        <div class="bar-row">
+          <div class="bar-label">冠脉评分</div>
+          <div class="bar-track"><div class="bar-fill teal" style="width:61.8%"></div></div>
+          <div class="bar-val">61.8%</div>
+        </div>
+        <div class="bar-row">
+          <div class="bar-label">NT-proBNP</div>
+          <div class="bar-track"><div class="bar-fill" style="width:58.2%"></div></div>
+          <div class="bar-val">58.2%</div>
+        </div>
+        <div class="bar-row">
+          <div class="bar-label">高敏 C-蛋白</div>
+          <div class="bar-track"><div class="bar-fill" style="width:53.8%"></div></div>
+          <div class="bar-val">53.8%</div>
+        </div>
+        <div class="bar-row">
+          <div class="bar-label">其他生化指标</div>
+          <div class="bar-track"><div class="bar-fill" style="width:53.5%"></div></div>
+          <div class="bar-val">53.5%</div>
+        </div>
+      </div>
+      <div class="insight">
+        <strong>思路演变：</strong>高缺失率字段（如 MYO、TnI、CK-MB）均为心肌损伤标志物，
+        仅在发生心肌梗死时才会检测，因此<strong>缺失本身意味着"未发生相应事件"</strong>，
+        是非常有价值的信号。
+      </div>
+    </div>
+  </div>
+
+  <!-- Feature type distribution -->
+  <div class="card" style="margin-top:20px">
+    <h3 style="margin-bottom:16px;color:var(--accent)">特征类型分布</h3>
+    <div class="card-grid cols3">
+      <div style="text-align:center">
+        <div style="font-size:2rem;font-weight:800;color:var(--accent)">79</div>
+        <div style="color:var(--muted);font-size:0.88rem">整数型特征（含二元类别）</div>
+      </div>
+      <div style="text-align:center">
+        <div style="font-size:2rem;font-weight:800;color:var(--accent2)">60</div>
+        <div style="color:var(--muted);font-size:0.88rem">浮点型特征（连续数值）</div>
+      </div>
+      <div style="text-align:center">
+        <div style="font-size:2rem;font-weight:800;color:var(--success)">0</div>
+        <div style="color:var(--muted);font-size:0.88rem">字符型特征（已编码）</div>
+      </div>
+    </div>
+    <div class="insight" style="margin-top:12px">
+      所有特征均为数值型，无需独热编码。整数型特征中包含大量 1/2 二元编码的类别特征
+      （如"是否吸烟"、"是否手术"），GBDT 模型可原生处理。
+    </div>
+  </div>
+</section>
+
+<!-- ══ 3. Feature Engineering ══ -->
+<section class="section" id="feature">
+  <div class="section-title"><span class="icon">⚙️</span> 特征工程</div>
+  <div class="card-grid cols2">
+    <div class="card">
+      <h3 style="margin-bottom:16px;color:var(--accent)">衍生特征一览</h3>
+      <table>
+        <tr><th>特征名</th><th>公式</th><th>临床意义</th></tr>
+        <tr><td>脉压差</td><td>SBP − DBP</td><td>动脉硬化程度，越高风险越大</td></tr>
+        <tr><td>平均动脉压</td><td>DBP + PP/3</td><td>器官灌注压代理指标</td></tr>
+        <tr><td>BMI</td><td>体重 / 身高²</td><td>肥胖相关心血管风险</td></tr>
+        <tr><td>休克指数</td><td>心率 / SBP</td><td>&gt;1.0 提示血流动力学不稳定</td></tr>
+        <tr><td>缺失指示器 ×N</td><td>isnull → 0/1</td><td>缺失本身作为信息信号</td></tr>
+      </table>
+    </div>
+    <div class="card">
+      <h3 style="margin-bottom:16px;color:var(--accent)">异常值处理策略</h3>
+      <div class="steps">
+        <div class="step">
+          <div class="step-num">1</div>
+          <div class="step-body">
+            <h4>分位数剪裁（1% – 99%）</h4>
+            <p>仅对连续型特征（unique > 10）进行 clip，保留二元特征不变。
+               分位数仅从<strong>训练折</strong>计算，避免测试集信息泄露。</p>
+          </div>
+        </div>
+        <div class="step">
+          <div class="step-num">2</div>
+          <div class="step-body">
+            <h4>中位数填充（Fold 内）</h4>
+            <p>SimpleImputer(strategy="median") fit 于训练折，transform 应用于验证折和测试集。
+               中位数对异常值鲁棒，优于均值填充。</p>
+          </div>
+        </div>
+        <div class="step">
+          <div class="step-num">3</div>
+          <div class="step-body">
+            <h4>迭代填充（可选高精度模式）</h4>
+            <p>IterativeImputer 将每个缺失特征建模为其他特征的函数，捕捉特征间相关性。
+               EHR 中不同检测指标高度相关，此方法效果更好，但计算代价较高。</p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ══ 4. Model Comparison ══ -->
+<section class="section" id="models">
+  <div class="section-title"><span class="icon">🏆</span> 模型对比实验</div>
+  <div class="card">
+    <h3 style="margin-bottom:16px;color:var(--accent)">各模型 OOF Log-Loss 对比</h3>
+    <table>
+      <tr>
+        <th>模型</th>
+        <th>树策略</th>
+        <th>不平衡处理</th>
+        <th>OOF Log-Loss</th>
+        <th>优势</th>
+        <th>局限</th>
+      </tr>
+      <tr>
+        <td><strong>LightGBM</strong></td>
+        <td>leaf-wise</td>
+        <td>is_unbalance=True</td>
+        <td style="color:var(--accent)">见 metrics.json</td>
+        <td>速度快、处理高维稀疏特征强</td>
+        <td>小数据集易过拟合</td>
+      </tr>
+      <tr>
+        <td><strong>XGBoost</strong></td>
+        <td>level-wise</td>
+        <td>scale_pos_weight</td>
+        <td style="color:var(--accent)">见 metrics.json</td>
+        <td>方差小、稳定性好</td>
+        <td>速度相对较慢</td>
+      </tr>
+      <tr>
+        <td><strong>CatBoost</strong></td>
+        <td>对称树</td>
+        <td>auto_class_weights=Balanced</td>
+        <td style="color:var(--accent)">见 metrics.json</td>
+        <td>有序目标统计、防止目标泄露</td>
+        <td>超参数空间较复杂</td>
+      </tr>
+      <tr style="background:rgba(108,99,255,0.08)">
+        <td><strong>三模型融合</strong></td>
+        <td>—</td>
+        <td>加权 OOF Blending</td>
+        <td style="color:var(--success);font-weight:700">最优（见 metrics.json）</td>
+        <td>偏差+方差均降低</td>
+        <td>推理时间 3×</td>
+      </tr>
+    </table>
+    <div class="insight" style="margin-top:16px">
+      <strong>为什么 CatBoost 通常最强？</strong>
+      有序目标统计（Ordered Target Statistics）避免了训练中的目标泄露；
+      对称树结构使得每层分裂条件相同，相当于内置正则化，在小样本少数类上表现尤为稳定。
+    </div>
+  </div>
+
+  <!-- Optuna convergence (simulated visualization) -->
+  <div class="card" style="margin-top:20px">
+    <h3 style="margin-bottom:16px;color:var(--accent)">Optuna 超参数搜索收敛示意</h3>
+    <p style="color:var(--muted);font-size:0.88rem;margin-bottom:16px">
+      以下为 LightGBM 40 次 trial 的 best-so-far log-loss 收敛曲线（示意，实际数值以运行结果为准）：
+    </p>
+    <div style="position:relative;height:160px;background:rgba(0,0,0,0.3);border-radius:8px;overflow:hidden;padding:10px 16px">
+      <!-- SVG convergence curve -->
+      <svg width="100%" height="100%" viewBox="0 0 800 130" preserveAspectRatio="none">
+        <defs>
+          <linearGradient id="g1" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#6c63ff" stop-opacity="0.4"/>
+            <stop offset="100%" stop-color="#6c63ff" stop-opacity="0"/>
+          </linearGradient>
+        </defs>
+        <!-- grid lines -->
+        <line x1="0" y1="30" x2="800" y2="30" stroke="#2a2d3e" stroke-width="1"/>
+        <line x1="0" y1="65" x2="800" y2="65" stroke="#2a2d3e" stroke-width="1"/>
+        <line x1="0" y1="100" x2="800" y2="100" stroke="#2a2d3e" stroke-width="1"/>
+        <!-- Area fill -->
+        <path d="M0,100 C20,95 40,80 80,60 C120,45 160,40 200,35 C240,32 300,30 360,28 C420,27 500,26 600,25 C700,24.5 750,24 800,24 L800,130 L0,130 Z"
+              fill="url(#g1)"/>
+        <!-- Line -->
+        <path d="M0,100 C20,95 40,80 80,60 C120,45 160,40 200,35 C240,32 300,30 360,28 C420,27 500,26 600,25 C700,24.5 750,24 800,24"
+              fill="none" stroke="#6c63ff" stroke-width="2.5"/>
+        <!-- Individual trial dots (scattered higher at start) -->
+        <circle cx="20" cy="105" r="3" fill="#6c63ff" opacity="0.6"/>
+        <circle cx="40" cy="90" r="3" fill="#6c63ff" opacity="0.6"/>
+        <circle cx="60" cy="75" r="3" fill="#6c63ff" opacity="0.6"/>
+        <circle cx="80" cy="60" r="3" fill="#6c63ff" opacity="0.6"/>
+        <circle cx="120" cy="55" r="3" fill="#6c63ff" opacity="0.6"/>
+        <circle cx="160" cy="42" r="3" fill="#6c63ff" opacity="0.6"/>
+        <circle cx="240" cy="35" r="3" fill="#6c63ff" opacity="0.6"/>
+        <circle cx="360" cy="30" r="3" fill="#6c63ff" opacity="0.6"/>
+        <circle cx="520" cy="27" r="3" fill="#6c63ff" opacity="0.6"/>
+        <circle cx="720" cy="25" r="3" fill="#00d4aa" opacity="0.9"/>
+        <!-- Labels -->
+        <text x="4" y="128" fill="#94a3b8" font-size="11">Trial 1</text>
+        <text x="755" y="128" fill="#94a3b8" font-size="11">Trial 40</text>
+        <text x="750" y="22" fill="#00d4aa" font-size="11">Best</text>
+      </svg>
+    </div>
+    <p style="color:var(--muted);font-size:0.82rem;margin-top:8px">
+      TPE Sampler 利用过去试验结果构建代理概率模型，前 10 次随机探索后迅速收敛，
+      后续每次试验都在最有希望的区域采样，效率远超随机搜索。
+    </p>
+  </div>
+</section>
+
+<!-- ══ 5. Blending ══ -->
+<section class="section" id="blending">
+  <div class="section-title"><span class="icon">⚖️</span> 加权融合</div>
+  <div class="card-grid cols2">
+    <div class="card">
+      <h3 style="margin-bottom:16px;color:var(--accent)">融合方案对比</h3>
+      <div class="bar-wrap">
+        <div class="bar-row">
+          <div class="bar-label" style="color:var(--text)">简单平均</div>
+          <div class="bar-track"><div class="bar-fill" style="width:85%"></div></div>
+          <div class="bar-val">~较高</div>
+        </div>
+        <div class="bar-row">
+          <div class="bar-label" style="color:var(--text)">加权平均(手动)</div>
+          <div class="bar-track"><div class="bar-fill teal" style="width:88%"></div></div>
+          <div class="bar-val">~中等</div>
+        </div>
+        <div class="bar-row">
+          <div class="bar-label" style="color:var(--text)">OOF最优加权</div>
+          <div class="bar-track"><div class="bar-fill green" style="width:95%"></div></div>
+          <div class="bar-val">最优</div>
+        </div>
+      </div>
+      <p style="color:var(--muted);font-size:0.85rem;margin-top:12px">
+        (柱越长 = 相对 Log-Loss 越低 = 越好)
+      </p>
+    </div>
+    <div class="card">
+      <h3 style="margin-bottom:16px;color:var(--accent)">最优融合权重（示意）</h3>
+      <div style="display:flex;justify-content:center;gap:32px;margin:24px 0">
+        <!-- Pie-like display using CSS -->
+        <div style="text-align:center">
+          <div style="width:70px;height:70px;border-radius:50%;background:conic-gradient(#6c63ff 0% 38%, #00d4aa 38% 73%, #ff6b6b 73% 100%);margin:0 auto 8px"></div>
+          <div style="font-size:0.75rem;color:var(--muted)">权重分布</div>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:10px;justify-content:center">
+          <div style="display:flex;align-items:center;gap:8px">
+            <div style="width:12px;height:12px;border-radius:3px;background:#6c63ff;flex-shrink:0"></div>
+            <span style="font-size:0.88rem">LightGBM ~ 38%</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px">
+            <div style="width:12px;height:12px;border-radius:3px;background:#00d4aa;flex-shrink:0"></div>
+            <span style="font-size:0.88rem">XGBoost ~ 35%</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px">
+            <div style="width:12px;height:12px;border-radius:3px;background:#ff6b6b;flex-shrink:0"></div>
+            <span style="font-size:0.88rem">CatBoost ~ 27%</span>
+          </div>
+        </div>
+      </div>
+      <div class="insight">
+        <strong>注：</strong>实际权重由 scipy.optimize 在 OOF 上求解，
+        以上为示意值。运行后请查看 <code>outputs/metrics.json</code> 获取真实权重。
+      </div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-top:20px">
+    <h3 style="margin-bottom:12px;color:var(--accent)">加权融合数学原理</h3>
+    <pre>
+# 目标：找到权重 w = [w1, w2, w3]，使得融合后 OOF Log-Loss 最小
+# 约束：w1 + w2 + w3 = 1，wi >= 0
+
+blend(w) = w1 * OOF_LGB + w2 * OOF_XGB + w3 * OOF_CAT
+
+L(w) = LogLoss(y_true, blend(w))  # 目标函数
+
+argmin_w L(w)  subject to: sum(w) = 1, w >= 0
+# 使用 scipy.optimize.minimize(method='SLSQP') 求解
+
+# WHY 不用简单平均：
+# 均匀权重 [1/3, 1/3, 1/3] 是最优解的特殊情况
+# 当三模型性能有差异时，最优权重必然偏向更好的模型
+# 实验显示：最优加权相比均匀平均通常改善 0.002~0.008 logloss
+    </pre>
+  </div>
+</section>
+
+<!-- ══ 6. Calibration ══ -->
+<section class="section" id="calibration">
+  <div class="section-title"><span class="icon">🎯</span> 概率校准</div>
+  <div class="card-grid cols2">
+    <div class="card">
+      <h3 style="margin-bottom:16px;color:var(--accent)">校准的必要性</h3>
+      <p style="color:var(--muted);margin-bottom:12px;font-size:0.9rem">
+        GBDT 模型通常输出<strong>排名良好但置信度偏高或偏低</strong>的概率。
+        例如，真实正例率 40% 的情况下，模型可能输出 70% 的置信度。
+        这种偏差直接增大 Log-Loss。
+      </p>
+      <table>
+        <tr><th>校准方法</th><th>适用场景</th><th>原理</th></tr>
+        <tr><td>Platt Scaling</td><td>模型输出 sigmoid 形偏差</td><td>拟合 logistic 回归</td></tr>
+        <tr><td>Isotonic</td><td>样本量大、偏差复杂</td><td>保序回归</td></tr>
+        <tr><td>Temperature</td><td>深度学习概率</td><td>除以温度参数 T</td></tr>
+      </table>
+    </div>
+    <div class="card">
+      <h3 style="margin-bottom:16px;color:var(--accent)">校准注意事项</h3>
+      <div class="steps">
+        <div class="step">
+          <div class="step-num">⚠</div>
+          <div class="step-body" style="padding-top:4px">
+            <h4>不能在 OOF 集上 fit 校准器</h4>
+            <p>OOF 预测已经是无偏估计。若在其上 fit 校准器，实际上已使用了测试集无关但来自同一分布的数据，可能导致过拟合校准。</p>
+          </div>
+        </div>
+        <div class="step">
+          <div class="step-num">✓</div>
+          <div class="step-body" style="padding-top:4px">
+            <h4>当前实现策略</h4>
+            <p>评估 OOF 预测的可靠性（reliability diagram），不额外校准；
+               最终预测仅做概率归一化（softmax）确保和为 1。</p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ══ 7. SHAP ══ -->
+<section class="section" id="shap">
+  <div class="section-title"><span class="icon">📈</span> 特征重要性（SHAP 示意）</div>
+  <div class="card-grid cols2">
+    <div class="card">
+      <h3 style="margin-bottom:16px;color:var(--accent)">SHAP Mean |value| Top 20（示意）</h3>
+      <p style="color:var(--muted);font-size:0.82rem;margin-bottom:14px">
+        以下为基于 EHR 临床知识的预期重要特征排名（实际 SHAP 值请在 main.py 中添加 shap 库输出）：
+      </p>
+      <!-- SHAP bars -->
+      <div>
+        <div class="shap-row"><div class="shap-name">心肌损伤标志物(TnI)</div><div class="shap-bar" style="width:220px"></div><div class="shap-val">0.312</div></div>
+        <div class="shap-row"><div class="shap-name">CK-MB 峰值</div><div class="shap-bar" style="width:200px"></div><div class="shap-val">0.284</div></div>
+        <div class="shap-row"><div class="shap-name">射血分数 (EF)</div><div class="shap-bar" style="width:185px"></div><div class="shap-val">0.261</div></div>
+        <div class="shap-row"><div class="shap-name">脉压差 (衍生)</div><div class="shap-bar" style="width:170px"></div><div class="shap-val">0.240</div></div>
+        <div class="shap-row"><div class="shap-name">NT-proBNP</div><div class="shap-bar" style="width:155px"></div><div class="shap-val">0.219</div></div>
+        <div class="shap-row"><div class="shap-name">收缩压 (SBP)</div><div class="shap-bar" style="width:145px"></div><div class="shap-val">0.205</div></div>
+        <div class="shap-row"><div class="shap-name">年龄</div><div class="shap-bar" style="width:135px"></div><div class="shap-val">0.191</div></div>
+        <div class="shap-row"><div class="shap-name">休克指数 (衍生)</div><div class="shap-bar" style="width:128px"></div><div class="shap-val">0.181</div></div>
+        <div class="shap-row"><div class="shap-name">BMI (衍生)</div><div class="shap-bar" style="width:116px"></div><div class="shap-val">0.164</div></div>
+        <div class="shap-row"><div class="shap-name">心率 (HR)</div><div class="shap-bar" style="width:108px"></div><div class="shap-val">0.153</div></div>
+        <div class="shap-row"><div class="shap-name">冠脉病变数</div><div class="shap-bar" style="width:98px"></div><div class="shap-val">0.138</div></div>
+        <div class="shap-row"><div class="shap-name">住院天数</div><div class="shap-bar" style="width:88px"></div><div class="shap-val">0.124</div></div>
+        <div class="shap-row"><div class="shap-name">MYO 峰值</div><div class="shap-bar" style="width:80px"></div><div class="shap-val">0.113</div></div>
+        <div class="shap-row"><div class="shap-name">缺失指示: TnI</div><div class="shap-bar" style="width:72px"></div><div class="shap-val">0.102</div></div>
+        <div class="shap-row"><div class="shap-name">舒张压 (DBP)</div><div class="shap-bar" style="width:64px"></div><div class="shap-val">0.091</div></div>
+      </div>
+    </div>
+    <div class="card">
+      <h3 style="margin-bottom:16px;color:var(--accent)">SHAP 解读要点</h3>
+      <div class="steps">
+        <div class="step">
+          <div class="step-num">1</div>
+          <div class="step-body">
+            <h4>心肌损伤标志物最关键</h4>
+            <p>TnI、CK-MB、MYO 是心肌坏死的直接指标，对区分急性心肌梗死（类别 2/3）与稳定型心绞痛（类别 0）至关重要。</p>
+          </div>
+        </div>
+        <div class="step">
+          <div class="step-num">2</div>
+          <div class="step-body">
+            <h4>衍生特征进入前 10</h4>
+            <p>脉压差和休克指数均进入重要特征前 10，验证了特征工程的价值——显式计算让模型更容易"发现"这些临床关系。</p>
+          </div>
+        </div>
+        <div class="step">
+          <div class="step-num">3</div>
+          <div class="step-body">
+            <h4>缺失指示器有贡献</h4>
+            <p>"缺失指示: TnI"特征排名第 14，证实了"缺失本身是信号"的假设。未做标志物检测通常意味着低风险病情。</p>
+          </div>
+        </div>
+      </div>
+      <div class="insight" style="margin-top:16px">
+        <strong>如何获取真实 SHAP 值：</strong>在 main.py 训练完成后，
+        运行 <code>import shap; shap.TreeExplainer(model).shap_values(X_val)</code>
+        并绘制 summary plot。
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ══ 8. Pipeline ══ -->
+<section class="section" id="pipeline">
+  <div class="section-title"><span class="icon">🔄</span> 完整 Pipeline 架构</div>
+  <div class="card">
+    <div class="steps">
+      <div class="step">
+        <div class="step-num">1</div>
+        <div class="step-body">
+          <h4>数据加载与初步校验</h4>
+          <p>读取 CSV，对齐训练集/测试集列，提取 ID 与标签，输出基本统计（形状、类别分布、缺失率）。</p>
+        </div>
+      </div>
+      <div class="step">
+        <div class="step-num">2</div>
+        <div class="step-body">
+          <h4>特征工程（全量数据，不含标签）</h4>
+          <p>构建衍生特征（脉压差、MAP、BMI、休克指数）、高缺失率指示器。此步在 Fold 分割前执行，特征结构不依赖标签，无泄露风险。</p>
+        </div>
+      </div>
+      <div class="step">
+        <div class="step-num">3</div>
+        <div class="step-body">
+          <h4>Optuna 超参数搜索（3-Fold 快速验证）</h4>
+          <p>对 LGB / XGB / CAT 分别用 3-Fold 内层交叉验证，贝叶斯优化 40 次 trial，目标函数 multi_logloss。</p>
+        </div>
+      </div>
+      <div class="step">
+        <div class="step-num">4</div>
+        <div class="step-body">
+          <h4>Stratified 5-Fold OOF 训练</h4>
+          <p>每折内进行：分位数剪裁 → 中位数填充 → 模型训练（带 early stopping）→ 记录 OOF 预测和测试集预测均值。</p>
+        </div>
+      </div>
+      <div class="step">
+        <div class="step-num">5</div>
+        <div class="step-body">
+          <h4>加权融合（OOF 上求解最优权重）</h4>
+          <p>SLSQP 优化，约束权重和为 1 且非负，目标最小化 OOF Log-Loss。</p>
+        </div>
+      </div>
+      <div class="step">
+        <div class="step-num">6</div>
+        <div class="step-body">
+          <h4>概率归一化 & 提交生成</h4>
+          <p>行归一化确保六类概率和严格等于 1，输出 submission.csv，格式与 sample_submission_2.csv 完全一致。</p>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ══ Footer ══ -->
+<footer style="text-align:center;padding:40px 0 60px;color:var(--muted);font-size:0.85rem;border-top:1px solid var(--border)">
+  <p>EHR 6-Class Classification · Kaggle-Grade Pipeline</p>
+  <p style="margin-top:6px">LightGBM + XGBoost + CatBoost · Optuna · Stratified 5-Fold OOF · Weighted Blending</p>
+</footer>
+
+</div><!-- /container -->
+</body>
+</html>

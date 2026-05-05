@@ -1,0 +1,31 @@
+# Python cache / bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Tool / editor local state
+.claude/
+.idea/
+.vscode/
+
+# OS artifacts
+.DS_Store
+Thumbs.db
+
+# Training artifacts / logs
+catboost_info/
+outputs/
+
+# Large local datasets
+dataset/
+
+# Optional local experiment files
+*.log
+*.tmp
+*.bak
