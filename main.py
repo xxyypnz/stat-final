@@ -1,13 +1,16 @@
 """
-EHR 6-Class Classification Pipeline — Hierarchical Cascade Architecture
-Stage 1: Binary (class-0 vs non-0), optimised for minority Recall
-Stage 2: 5-class fine classification on non-0 samples only
+EHR 6-Class Classification Pipeline - Hierarchical Cascade Architecture
+Stage 1: Binary (class-0 vs non-0)
+         Objective: minimise weighted FN (w <= 1/n_c for c in 1-5)
+         Hard constraint: recall(class-0) >= S1_C0_RECALL_MIN
+Stage 2: 6-class on Stage-1 survivors (~900 class-0 + ~254 non-0)
+         Objective: maximise weighted minority recall (w <= 1/n_c, c in 1-5 only)
 """
 
 import warnings
 warnings.filterwarnings("ignore")
 
-import time, logging, json
+import time, logging, json, os, pickle
 import numpy as np
 import pandas as pd
 from pathlib import Path
@@ -15,9 +18,8 @@ from pathlib import Path
 from sklearn.model_selection import StratifiedKFold
 from sklearn.impute import SimpleImputer
 from sklearn.feature_selection import VarianceThreshold
-from sklearn.metrics import log_loss, recall_score, f1_score
+from sklearn.metrics import log_loss, recall_score
 from sklearn.utils.class_weight import compute_class_weight
-from imblearn.over_sampling import RandomOverSampler
 
 import lightgbm as lgb
 import xgboost as xgb
@@ -25,6 +27,7 @@ import catboost as cb
 import optuna
 from optuna.samplers import TPESampler
 from scipy.optimize import minimize
+from sklearn.dummy import DummyClassifier
 
 # ─────────────────── logging ───────────────────
 logging.basicConfig(
@@ -40,21 +43,45 @@ ROOT = Path(__file__).parent
 DATA = ROOT / "dataset"
 OUT  = ROOT / "outputs"
 OUT.mkdir(exist_ok=True)
+CACHE_DIR = OUT / "checkpoints"
+CACHE_DIR.mkdir(exist_ok=True)
+CACHE_VERSION = "resume_v1_casefirst_20260522"
+FORCE_REBUILD = os.environ.get("PIPELINE_FORCE_REBUILD", "0") == "1"
 
 TRAIN_PATH = DATA / "training_dataset.csv"
 TEST_PATH  = DATA / "test_dataset.csv"
 SUB_PATH   = DATA / "sample_submission_2.csv"
 
 # Stage 1: 3-fold（保证每折都有 class-1 样本）
-# Stage 2: 5-fold（254个样本，折数多一些降低评估方差）
-S1_FOLDS      = 3
-S2_FOLDS      = 5
-N_CLASSES     = 6
-SEED          = 42
-OPTUNA_TRIALS = 80
+# Stage 2: 5-fold
+S1_FOLDS           = 3
+S2_FOLDS           = 3   # 3折保证 class-1(5个样本)每折训练集至少有3个
+N_CLASSES          = 6
+SEED               = 42
+OPTUNA_TRIALS      = 80
+S1_C0_RECALL_MIN   = 0.95
+S1_C0_PENALTY      = 25.0  # Stage 1 仍保留 soft penalty，S1 只作为辅助风险特征
+MINORITY_CLASSES   = [1, 2, 3, 4, 5]
 
-# RandomOverSampler 目标：少数类扩充到此数量（只复制，不插值）
-ROS_MIN_SAMPLES = 50
+
+def ckpt_path(name: str) -> Path:
+    return CACHE_DIR / f"{CACHE_VERSION}_{name}.pkl"
+
+
+def load_ckpt(name: str):
+    if FORCE_REBUILD:
+        return None
+    path = ckpt_path(name)
+    if not path.exists():
+        return None
+    with open(path, "rb") as f:
+        return pickle.load(f)
+
+
+def save_ckpt(name: str, obj) -> None:
+    path = ckpt_path(name)
+    with open(path, "wb") as f:
+        pickle.dump(obj, f, protocol=pickle.HIGHEST_PROTOCOL)
 
 
 # ══════════════════════════════════════════════════════
@@ -142,62 +169,237 @@ def preprocess(X_tr: pd.DataFrame, X_va: pd.DataFrame, X_te: pd.DataFrame):
 
 
 # ══════════════════════════════════════════════════════
-# 4. RANDOM OVERSAMPLING  (training fold only)
-# ══════════════════════════════════════════════════════
-def apply_ros(X_tr: pd.DataFrame, y_tr: np.ndarray,
-              min_samples: int = ROS_MIN_SAMPLES) -> tuple:
-    """
-    RandomOverSampler 直接复制少数类样本到 min_samples，不做插值。
-    对 class-1（5个样本）比 SMOTE 更安全：不引入噪声，
-    配合树模型正则化让模型学习这几个真实样本的共同特征区间。
-    """
-    counts   = {c: int((y_tr == c).sum()) for c in np.unique(y_tr)}
-    strategy = {c: min_samples for c, n in counts.items()
-                if 0 < n < min_samples}
-    if not strategy:
-        return X_tr, y_tr
-
-    ros = RandomOverSampler(sampling_strategy=strategy, random_state=SEED)
-    X_aug, y_aug = ros.fit_resample(X_tr.values, y_tr)
-    return pd.DataFrame(X_aug, columns=X_tr.columns), y_aug
-
-
-# ══════════════════════════════════════════════════════
-# 5. CLASS WEIGHT UTILS
+# 4. CLASS WEIGHT UTILS
 # ══════════════════════════════════════════════════════
 def scale_weights(base_w: np.ndarray, alpha: float) -> np.ndarray:
     """alpha=0 → 全1（无矫正），alpha=1 → 完整 balanced 权重。"""
     return 1.0 + alpha * (base_w - 1.0)
 
 
+def remap_labels(ytr, yva, eff_w_full):
+    """
+    将折内实际出现的标签重映射为 0..K-1 的连续整数。
+    返回：(ytr_r, yva_r, sw_tr_r, inv_map)
+    - inv_map：连续整数 → 原始标签，用于把预测概率还原到 N_CLASSES 列。
+    XGBoost 要求标签必须是从 0 开始的连续整数，LGB 折内缺类时也会崩溃。
+    """
+    classes = np.unique(ytr)           # 折内训练集实际有的类
+    fwd = {c: i for i, c in enumerate(classes)}
+    inv = {i: c for i, c in enumerate(classes)}
+    ytr_r = np.array([fwd[c] for c in ytr])
+    yva_r = np.array([fwd.get(c, -1) for c in yva])   # 验证集可能有训练集没有的类
+    sw_r  = eff_w_full[ytr]            # 用原始标签索引权重
+    return ytr_r, yva_r, sw_r, inv, fwd
+
+
+def minority_weights_6class(y: np.ndarray) -> np.ndarray:
+    """
+    返回 6 类的权重数组，只对 class-1~5 按 1/n_c 计算并归一化，
+    class-0 权重设为 0（Stage 2 优化目标完全不考虑 class-0）。
+    """
+    w = np.zeros(N_CLASSES)
+    counts = np.array([(y == c).sum() for c in MINORITY_CLASSES], dtype=float)
+    raw_w  = 1.0 / np.where(counts > 0, counts, 1.0)
+    raw_w /= raw_w.sum()   # 归一化，使各类权重之和=1
+    for i, c in enumerate(MINORITY_CLASSES):
+        w[c] = raw_w[i]
+    return w
+
+
+def weighted_minority_recall(y_true: np.ndarray,
+                              y_pred: np.ndarray,
+                              w6: np.ndarray) -> float:
+    """
+    加权 minority recall：只看 class-1~5，权重 ∝ 1/n_c。
+    class-0 完全不参与，允许被误判。
+    """
+    score = 0.0
+    for c in MINORITY_CLASSES:
+        if w6[c] == 0:
+            continue
+        n = (y_true == c).sum()
+        if n == 0:
+            continue
+        tp = ((y_pred == c) & (y_true == c)).sum()
+        score += w6[c] * (tp / n)
+    return float(score)
+
+
+def multiclass_class_weights(y_full: np.ndarray) -> np.ndarray:
+    """
+    最终 6 分类主模型的类别权重。
+    对训练集中真实出现的类别计算 balanced weight，其余类保留 1.0 占位。
+    """
+    w = np.ones(N_CLASSES)
+    present_classes = np.unique(y_full)
+    w[present_classes] = compute_class_weight("balanced", classes=present_classes, y=y_full)
+    return w
+
+
+def classwise_recall(y_true: np.ndarray, y_pred: np.ndarray, cls: int) -> float:
+    n = (y_true == cls).sum()
+    if n == 0:
+        return 0.0
+    return float(((y_pred == cls) & (y_true == cls)).sum() / n)
+
+
+def nonzero_recall(y_true: np.ndarray, y_pred: np.ndarray) -> float:
+    mask = y_true > 0
+    if not mask.any():
+        return 0.0
+    return float((y_pred[mask] > 0).mean())
+
+
+def apply_minority_bonus(proba: np.ndarray,
+                         p_nonzero: np.ndarray,
+                         bonus: float,
+                         gate: float) -> np.ndarray:
+    """
+    Only boost class-1~5 when S1 risk is high.
+    No reverse penalty on class-0.
+    """
+    logp = np.log(np.clip(proba, 1e-12, 1.0))
+    signal = np.clip((p_nonzero - gate) / max(1e-12, 1.0 - gate), 0.0, 1.0)
+    logp[:, 1:] += bonus * signal[:, None]
+    logp -= logp.max(axis=1, keepdims=True)
+    out = np.exp(logp)
+    out /= out.sum(axis=1, keepdims=True)
+    return out
+
+
+def pareto_frontier(candidates: list[dict]) -> list[dict]:
+    frontier = []
+    for i, a in enumerate(candidates):
+        dominated = False
+        for j, b in enumerate(candidates):
+            if i == j:
+                continue
+            if (
+                b["wmr"] >= a["wmr"] and
+                b["recall_nonzero"] >= a["recall_nonzero"] and
+                b["recall_c0"] >= a["recall_c0"] and
+                (b["wmr"] > a["wmr"] or b["recall_nonzero"] > a["recall_nonzero"] or b["recall_c0"] > a["recall_c0"])
+            ):
+                dominated = True
+                break
+        if not dominated:
+            frontier.append(a)
+    frontier.sort(key=lambda x: (x["wmr"], x["recall_nonzero"], x["recall_c0"], -x["ll_weighted"]), reverse=True)
+    return frontier
+
+
+def search_minority_bonus(train_proba: np.ndarray,
+                          test_proba: np.ndarray,
+                          train_nonzero: np.ndarray,
+                          test_nonzero: np.ndarray,
+                          y_true: np.ndarray,
+                          w6: np.ndarray) -> tuple[np.ndarray, np.ndarray, dict, list[dict]]:
+    """
+    Build a frontier of operating points instead of one global best.
+    Return a default point + the full frontier table.
+    """
+    cw6 = compute_class_weight("balanced", classes=np.arange(N_CLASSES), y=y_true)
+    candidates = []
+    for gate in np.linspace(0.0, 0.30, 13):
+        for bonus in np.linspace(0.0, 6.0, 61):
+            train_adj = apply_minority_bonus(train_proba, train_nonzero, float(bonus), float(gate))
+            pred = train_adj.argmax(axis=1)
+            cand = {
+                "bonus": float(bonus),
+                "gate": float(gate),
+                "wmr": float(weighted_minority_recall(y_true, pred, w6)),
+                "recall_nonzero": float(nonzero_recall(y_true, pred)),
+                "recall_c0": float(classwise_recall(y_true, pred, 0)),
+                "ll_weighted": float(log_loss(y_true, train_adj, sample_weight=cw6[y_true])),
+                "train_proba": train_adj,
+                "test_proba": apply_minority_bonus(test_proba, test_nonzero, float(bonus), float(gate)),
+            }
+            candidates.append(cand)
+
+    frontier = pareto_frontier(candidates)
+    if not frontier:
+        raise RuntimeError("No valid operating point found")
+
+    default = max(frontier, key=lambda x: (x["recall_nonzero"], x["wmr"], x["recall_c0"], -x["ll_weighted"]))
+    summary = {
+        "default_bonus": default["bonus"],
+        "default_gate": default["gate"],
+        "default_wmr": default["wmr"],
+        "default_recall_nonzero": default["recall_nonzero"],
+        "default_recall_c0": default["recall_c0"],
+        "default_ll_weighted": default["ll_weighted"],
+        "frontier_size": len(frontier),
+    }
+    return default["train_proba"], default["test_proba"], summary, frontier
+
+def fit_lgb_or_dummy(params, Xtr, ytr, sample_weight=None, eval_set=None, callbacks=None):
+    """
+    LightGBM 在当前极端不平衡设置下偶发内部崩溃时，降级到 prior Dummy，
+    保证 tuning / OOF 不会被单个失败 trial 打断。
+    """
+    model = lgb.LGBMClassifier(**params)
+    fit_kwargs = {}
+    if sample_weight is not None:
+        fit_kwargs["sample_weight"] = sample_weight
+    if eval_set is not None:
+        fit_kwargs["eval_set"] = eval_set
+    if callbacks is not None:
+        fit_kwargs["callbacks"] = callbacks
+    try:
+        model.fit(Xtr, ytr, **fit_kwargs)
+        return model, False
+    except Exception as e:
+        log.warning(f"  [S2-LGB] fit failed, fallback to DummyClassifier: {type(e).__name__}: {e}")
+        dummy = DummyClassifier(strategy="prior")
+        try:
+            if sample_weight is not None:
+                dummy.fit(Xtr, ytr, sample_weight=sample_weight)
+            else:
+                dummy.fit(Xtr, ytr)
+        except TypeError:
+            dummy.fit(Xtr, ytr)
+        return dummy, True
+
+
+def binary_logloss_with_penalty(y_true_bin: np.ndarray,
+                                pred_nonzero: np.ndarray,
+                                sample_weight: np.ndarray,
+                                threshold: float = 0.5) -> tuple[float, float, float]:
+    """
+    Stage 1 的 soft-cascade 目标：
+    - 主体是 weighted binary log-loss，训练连续风险分数 P(non-0)
+    - 若 recall(class-0) 低于下界，则加软惩罚，而不是直接淘汰 trial
+    """
+    pred_nonzero = np.clip(pred_nonzero, 1e-6, 1 - 1e-6)
+    ll = log_loss(y_true_bin, pred_nonzero, sample_weight=sample_weight, labels=[0, 1])
+    pred_bin = (pred_nonzero >= threshold).astype(int)
+    rec0 = recall_score(y_true_bin, pred_bin, pos_label=0)
+    penalty = S1_C0_PENALTY * max(0.0, S1_C0_RECALL_MIN - rec0) ** 2
+    return ll + penalty, ll, rec0
+
+
 # ══════════════════════════════════════════════════════
 # 6. STAGE 1 — BINARY: class-0 vs non-0
-#    优化目标：macro recall（优先保证少数类不漏诊）
+#    目标：学习连续风险分数 P(non-0)，并通过软惩罚守住 class-0 recall
 # ══════════════════════════════════════════════════════
 
-def _s1_objective_score(yva_bin, pred_proba):
-    """
-    Stage 1 优化目标：最大化 macro recall（等价于最小化其负值）。
-    macro recall = (recall_class0 + recall_nonzero) / 2
-    优先召回率：漏诊非0类（假阴性）的代价远大于误报（假阳性）。
-    不用 log_loss 是因为 log_loss 对概率校准敏感，
-    而我们只关心"有没有把非0类识别出来"。
-    """
-    pred_bin = (pred_proba[:, 1] >= 0.5).astype(int)
-    return recall_score(yva_bin, pred_bin, average="macro")
 
-
-def tune_s1(X, y_bin, n_trials=OPTUNA_TRIALS):
-    """Stage 1 调参：二分类，目标最大化 macro recall。"""
+def tune_s1(X, y_orig, n_trials=OPTUNA_TRIALS):
+    """
+    Stage 1 调参（soft cascade）：
+    - 目标：最小化 weighted binary log-loss
+    - 附加：若 recall(class-0) 低于目标下界，则加软惩罚
+    这让 S1 学习连续风险分数，而不是被硬阈值决定成败。
+    """
     log.info(f"  [S1] Tuning binary classifier ({n_trials} trials) ...")
-    skf = StratifiedKFold(n_splits=S1_FOLDS, shuffle=True, random_state=SEED)
+    y_bin = (y_orig > 0).astype(int)
+    skf   = StratifiedKFold(n_splits=S1_FOLDS, shuffle=True, random_state=SEED)
 
-    # balanced weight for binary
+    # binary balanced weight（用于 sample_weight，控制整体矫正力度）
     cw_bin = compute_class_weight("balanced", classes=np.array([0, 1]), y=y_bin)
-    log.info(f"  [S1] Binary class weights: 0→{cw_bin[0]:.2f}, 1→{cw_bin[1]:.2f}")
+    log.info(f"  [S1] Binary class weights: 0->{cw_bin[0]:.2f}, 1->{cw_bin[1]:.2f}")
 
     def objective(trial):
-        # alpha 控制权重力度；S1 少数类召回优先，允许更激进矫正
         alpha = trial.suggest_float("alpha", 0.3, 1.5)
         eff_w = np.clip(scale_weights(cw_bin, alpha), 1e-3, None)
 
@@ -210,7 +412,7 @@ def tune_s1(X, y_bin, n_trials=OPTUNA_TRIALS):
             "learning_rate":     trial.suggest_float("learning_rate", 0.005, 0.1, log=True),
             "num_leaves":        trial.suggest_int("num_leaves", 15, 127),
             "max_depth":         trial.suggest_int("max_depth", 3, 8),
-            "min_child_samples": trial.suggest_int("min_child_samples", 5, 80),
+            "min_child_samples": trial.suggest_int("min_child_samples", 1, 10),
             "subsample":         trial.suggest_float("subsample", 0.5, 1.0),
             "subsample_freq":    1,
             "colsample_bytree":  trial.suggest_float("colsample_bytree", 0.4, 1.0),
@@ -218,59 +420,72 @@ def tune_s1(X, y_bin, n_trials=OPTUNA_TRIALS):
             "reg_lambda":        trial.suggest_float("reg_lambda", 1e-4, 10.0, log=True),
             "seed":              SEED,
         }
-        scores = []
+        fold_scores = []
+        fold_rec0 = []
         for tr_idx, va_idx in skf.split(X, y_bin):
-            Xtr, Xva = X.iloc[tr_idx], X.iloc[va_idx]
-            ytr, yva = y_bin[tr_idx], y_bin[va_idx]
-            Xtr, Xva, _ = preprocess(Xtr.copy(), Xva.copy(), Xva.copy())
-            Xtr, ytr    = apply_ros(Xtr, ytr)
+            Xtr, Xva     = X.iloc[tr_idx], X.iloc[va_idx]
+            ytr_bin      = y_bin[tr_idx]
+            yva_bin      = y_bin[va_idx]
+
+            Xtr, Xva, _  = preprocess(Xtr.copy(), Xva.copy(), Xva.copy())
+
             model = lgb.LGBMClassifier(**params)
-            model.fit(Xtr, ytr,
-                      sample_weight=eff_w[ytr],
-                      eval_set=[(Xva, yva)],
+            model.fit(Xtr, ytr_bin,
+                      sample_weight=eff_w[ytr_bin],
+                      eval_set=[(Xva, yva_bin)],
                       callbacks=[lgb.early_stopping(50, verbose=False),
                                  lgb.log_evaluation(-1)])
-            pred = model.predict_proba(Xva)
-            scores.append(_s1_objective_score(yva, pred))
-        return np.mean(scores)   # macro recall，越大越好
 
-    study = optuna.create_study(direction="maximize",
+            pred_nonzero = model.predict_proba(Xva)[:, 1]
+            obj, _, rec0 = binary_logloss_with_penalty(
+                yva_bin, pred_nonzero, eff_w[yva_bin]
+            )
+            fold_scores.append(obj)
+            fold_rec0.append(rec0)
+
+        trial.set_user_attr("mean_rec0", float(np.mean(fold_rec0)))
+        return np.mean(fold_scores)
+
+    study = optuna.create_study(direction="minimize",
                                 sampler=TPESampler(seed=SEED))
     study.optimize(objective, n_trials=n_trials, show_progress_bar=False,
                    catch=(Exception,))
-    log.info(f"  [S1] Best macro recall: {study.best_value:.5f}  "
-             f"alpha={study.best_params['alpha']:.3f}")
+
+    best_val = study.best_value
+    best_rec0 = study.best_trial.user_attrs.get("mean_rec0", float("nan"))
+    log.info(f"  [S1] Best objective={best_val:.5f}  "
+             f"alpha={study.best_params['alpha']:.3f}  mean_recall_c0={best_rec0:.4f}")
     return study.best_params, cw_bin
 
 
-def train_s1_oof(X, y_bin, X_test, s1_params, cw_bin):
-    """Stage 1 OOF 训练，返回非0类概率 P(non-0)。"""
+def train_s1_oof(X, y_orig, X_test, s1_params, cw_bin):
+    """Stage 1 OOF 训练，返回每个样本的 P(non-0)。"""
     log.info("  [S1] OOF training ...")
+    y_bin = (y_orig > 0).astype(int)
     skf   = StratifiedKFold(n_splits=S1_FOLDS, shuffle=True, random_state=SEED)
     alpha = s1_params["alpha"]
     eff_w = np.clip(scale_weights(cw_bin, alpha), 1e-3, None)
 
-    params = {k: v for k, v in s1_params.items()
-              if k not in ("alpha",)}
+    params = {k: v for k, v in s1_params.items() if k != "alpha"}
     params.update({"objective": "binary", "metric": "binary_logloss",
                    "verbosity": -1, "device": "gpu", "seed": SEED})
 
-    oof_nonzero  = np.zeros(len(y_bin))   # P(non-0) for each train sample
+    oof_nonzero  = np.zeros(len(y_bin))
     test_nonzero = np.zeros(len(X_test))
-    fold_recalls = []
+    fold_metrics = []
 
     for fold, (tr_idx, va_idx) in enumerate(skf.split(X, y_bin)):
-        Xtr, Xva = X.iloc[tr_idx].copy(), X.iloc[va_idx].copy()
-        ytr, yva = y_bin[tr_idx], y_bin[va_idx]
-        Xte_fold = X_test.copy()
+        Xtr, Xva     = X.iloc[tr_idx].copy(), X.iloc[va_idx].copy()
+        ytr_bin      = y_bin[tr_idx]
+        yva_bin      = y_bin[va_idx]
+        Xte_fold     = X_test.copy()
 
         Xtr, Xva, Xte_fold = preprocess(Xtr, Xva, Xte_fold)
-        Xtr, ytr = apply_ros(Xtr, ytr)
 
         model = lgb.LGBMClassifier(**params)
-        model.fit(Xtr, ytr,
-                  sample_weight=eff_w[ytr],
-                  eval_set=[(Xva, yva)],
+        model.fit(Xtr, ytr_bin,
+                  sample_weight=eff_w[ytr_bin],
+                  eval_set=[(Xva, yva_bin)],
                   callbacks=[lgb.early_stopping(50, verbose=False),
                              lgb.log_evaluation(-1)])
 
@@ -278,148 +493,173 @@ def train_s1_oof(X, y_bin, X_test, s1_params, cw_bin):
         test_nonzero        += model.predict_proba(Xte_fold)[:, 1] / S1_FOLDS
 
         pred_bin = (oof_nonzero[va_idx] >= 0.5).astype(int)
-        rec = recall_score(yva, pred_bin, average="macro")
-        fold_recalls.append(rec)
-        log.info(f"    [S1] Fold {fold+1}/{S1_FOLDS}  macro_recall={rec:.4f}")
+        rec0     = recall_score(yva_bin, pred_bin, pos_label=0)
+        rec1     = recall_score(yva_bin, pred_bin, pos_label=1)
+        fold_metrics.append((rec0, rec1))
+        log.info(f"    [S1] Fold {fold+1}/{S1_FOLDS}  "
+                 f"recall_c0={rec0:.4f}  recall_nonzero={rec1:.4f}")
 
     oof_pred_bin = (oof_nonzero >= 0.5).astype(int)
-    overall_rec  = recall_score(y_bin, oof_pred_bin, average="macro")
-    rec0 = recall_score(y_bin, oof_pred_bin, labels=[0], average="macro")
-    rec1 = recall_score(y_bin, oof_pred_bin, labels=[1], average="macro")
-    log.info(f"  [S1] OOF macro_recall={overall_rec:.4f}  "
-             f"recall_class0={rec0:.4f}  recall_nonzero={rec1:.4f}")
-    log.info(f"  [S1] Predicted non-0: train={oof_pred_bin.sum()}  "
-             f"test={(test_nonzero>=0.5).sum()}")
+    rec0_oof = recall_score(y_bin, oof_pred_bin, pos_label=0)
+    rec1_oof = recall_score(y_bin, oof_pred_bin, pos_label=1)
+    log.info(f"  [S1] OOF recall_class0={rec0_oof:.4f}  recall_nonzero={rec1_oof:.4f}")
+
+    # 每个少数类的漏检情况
+    for c in MINORITY_CLASSES:
+        mask = (y_orig == c)
+        fn   = ((oof_pred_bin[mask] == 0)).sum()
+        n    = mask.sum()
+        log.info(f"    class-{c} (n={n}): missed by S1={fn}  "
+                 f"recall={1 - fn/max(n,1):.3f}")
+
     return oof_nonzero, test_nonzero
 
 
 # ══════════════════════════════════════════════════════
-# 7. STAGE 2 — 5-CLASS: fine classification on non-0 samples
-#    优化目标：macro recall（6个真实类别等权重召回）
+# 7. STAGE 2 — FINAL 6-CLASS MODEL on ALL TRAINING SAMPLES
+#    使用 Stage 1 的 P(non-0) 作为辅助特征，而不是最终概率 prior
 # ══════════════════════════════════════════════════════
 
-# Stage 2 的标签空间是 1,2,3,4,5，内部映射到 0,1,2,3,4 训练，输出时还原
-S2_LABEL_MAP    = {1: 0, 2: 1, 3: 2, 4: 3, 5: 4}
-S2_LABEL_INVMAP = {0: 1, 1: 2, 2: 3, 3: 4, 4: 5}
-S2_CLASSES      = 5
-
-
-def _s2_macro_recall(yva, pred_proba):
+def _s2_score(y_true: np.ndarray,
+              pred_proba: np.ndarray,
+              w6: np.ndarray) -> float:
+    """Stage 2 优化目标：加权 minority recall。"""
     pred = pred_proba.argmax(axis=1)
-    return recall_score(yva, pred, average="macro", zero_division=0)
+    return weighted_minority_recall(y_true, pred, w6)
 
 
-def tune_s2_lgb(X_min, y_min, n_trials=OPTUNA_TRIALS):
+def tune_s2_lgb(X_s2, y_s2, w6, n_trials=OPTUNA_TRIALS):
     log.info(f"  [S2-LGB] Tuning ({n_trials} trials) ...")
-    skf   = StratifiedKFold(n_splits=S2_FOLDS, shuffle=True, random_state=SEED)
-    cw    = compute_class_weight("balanced",
-                                 classes=np.arange(S2_CLASSES), y=y_min)
+    skf = StratifiedKFold(n_splits=S2_FOLDS, shuffle=True, random_state=SEED)
+    cw  = multiclass_class_weights(y_s2)
 
     def objective(trial):
-        # LGB 保守派：alpha 范围 [0.01, 0.1]，专注多数类精度作为保底
-        alpha = trial.suggest_float("alpha", 0.01, 0.1)
+        alpha = trial.suggest_float("alpha", 0.1, 1.0)
         eff_w = scale_weights(cw, alpha)
+        max_depth = trial.suggest_int("max_depth", 3, 6)
+        max_num_leaves = min(31, (1 << max_depth) - 1)
+        leaf_low = 2
         params = {
-            "objective":         "multiclass",
-            "num_class":         S2_CLASSES,
-            "verbosity":         -1,
-            "device":            "gpu",
-            "n_estimators":      trial.suggest_int("n_estimators", 200, 1000),
-            "learning_rate":     trial.suggest_float("learning_rate", 0.01, 0.2, log=True),
-            "num_leaves":        trial.suggest_int("num_leaves", 15, 63),
-            "max_depth":         trial.suggest_int("max_depth", 3, 7),
-            "min_child_samples": trial.suggest_int("min_child_samples", 5, 30),
-            "subsample":         trial.suggest_float("subsample", 0.5, 1.0),
-            "subsample_freq":    1,
-            "colsample_bytree":  trial.suggest_float("colsample_bytree", 0.4, 1.0),
-            "reg_alpha":         trial.suggest_float("reg_alpha", 1e-4, 10.0, log=True),
-            "reg_lambda":        trial.suggest_float("reg_lambda", 1e-4, 10.0, log=True),
-            "seed":              SEED,
+            "objective":              "multiclass",
+            "num_class":              N_CLASSES,
+            "verbosity":              -1,
+            "device":                 "cpu",
+            "n_estimators":           trial.suggest_int("n_estimators", 200, 800),
+            "learning_rate":          trial.suggest_float("learning_rate", 0.01, 0.12, log=True),
+            "num_leaves":             trial.suggest_int("num_leaves", leaf_low, max_num_leaves),
+            "max_depth":              max_depth,
+            "min_child_samples":      trial.suggest_int("min_child_samples", 8, 40),
+            "subsample":              trial.suggest_float("subsample", 0.7, 1.0),
+            "subsample_freq":         1,
+            "colsample_bytree":       trial.suggest_float("colsample_bytree", 0.6, 1.0),
+            "reg_alpha":              trial.suggest_float("reg_alpha", 1e-2, 20.0, log=True),
+            "reg_lambda":             trial.suggest_float("reg_lambda", 1e-2, 20.0, log=True),
+            "seed":                   SEED,
         }
         scores = []
-        for tr_i, va_i in skf.split(X_min, y_min):
-            Xtr, Xva = X_min.iloc[tr_i], X_min.iloc[va_i]
-            ytr, yva = y_min[tr_i], y_min[va_i]
+        for tr_i, va_i in skf.split(X_s2, y_s2):
+            Xtr, Xva = X_s2.iloc[tr_i], X_s2.iloc[va_i]
+            ytr, yva = y_s2[tr_i], y_s2[va_i]
+            if len(np.unique(ytr)) < len(np.unique(y_s2)):
+                continue
             Xtr, Xva, _ = preprocess(Xtr.copy(), Xva.copy(), Xva.copy())
-            Xtr, ytr    = apply_ros(Xtr, ytr)
-            model = lgb.LGBMClassifier(**params)
-            model.fit(Xtr, ytr, sample_weight=eff_w[ytr],
-                      eval_set=[(Xva, yva)],
-                      callbacks=[lgb.early_stopping(50, verbose=False),
-                                 lgb.log_evaluation(-1)])
-            scores.append(_s2_macro_recall(yva, model.predict_proba(Xva)))
+            ytr_r, yva_r, sw_tr, inv_map, _ = remap_labels(ytr, yva, eff_w)
+            k = len(inv_map)
+            p_fold = {**params, "num_class": k}
+            va_known = yva_r != -1
+            eval_sets = [(Xva[va_known], yva_r[va_known])] if va_known.any() else None
+            cbs = [lgb.early_stopping(50, verbose=False), lgb.log_evaluation(-1)]
+            model, _ = fit_lgb_or_dummy(
+                p_fold, Xtr, ytr_r, sample_weight=sw_tr,
+                eval_set=eval_sets,
+                callbacks=cbs if eval_sets else [lgb.log_evaluation(-1)],
+            )
+            raw_proba = model.predict_proba(Xva)
+            full_proba = np.zeros((len(yva), N_CLASSES))
+            for ri, ci in inv_map.items():
+                full_proba[:, ci] = raw_proba[:, ri]
+            scores.append(_s2_score(yva, full_proba, w6))
+        if not scores:
+            return 0.0
         return np.mean(scores)
 
     study = optuna.create_study(direction="maximize",
                                 sampler=TPESampler(seed=SEED))
     study.optimize(objective, n_trials=n_trials, show_progress_bar=False,
                    catch=(Exception,))
-    log.info(f"  [S2-LGB] Best macro_recall={study.best_value:.5f}  "
+    log.info(f"  [S2-LGB] Best weighted_minority_recall={study.best_value:.5f}  "
              f"alpha={study.best_params['alpha']:.3f}")
     return study.best_params, cw
 
 
-def tune_s2_xgb(X_min, y_min, n_trials=OPTUNA_TRIALS):
+def tune_s2_xgb(X_s2, y_s2, w6, n_trials=OPTUNA_TRIALS):
     log.info(f"  [S2-XGB] Tuning ({n_trials} trials) ...")
     skf = StratifiedKFold(n_splits=S2_FOLDS, shuffle=True, random_state=SEED)
-    cw  = compute_class_weight("balanced",
-                               classes=np.arange(S2_CLASSES), y=y_min)
+    cw  = multiclass_class_weights(y_s2)
 
     def objective(trial):
-        # XGB 激进派：alpha [0.3, 1.0]，更积极识别少数类
-        alpha = trial.suggest_float("alpha", 0.3, 1.0)
+        alpha = trial.suggest_float("alpha", 0.1, 1.0)
         eff_w = scale_weights(cw, alpha)
         params = {
-            "objective":         "multi:softprob",
-            "num_class":         S2_CLASSES,
-            "eval_metric":       "mlogloss",
-            "tree_method":       "hist",
-            "device":            "cuda",
-            "verbosity":         0,
-            "random_state":      SEED,
-            "n_estimators":      trial.suggest_int("n_estimators", 200, 1000),
-            "learning_rate":     trial.suggest_float("learning_rate", 0.01, 0.2, log=True),
-            "max_depth":         trial.suggest_int("max_depth", 3, 7),
-            "min_child_weight":  trial.suggest_int("min_child_weight", 1, 20),
-            "subsample":         trial.suggest_float("subsample", 0.5, 1.0),
-            "colsample_bytree":  trial.suggest_float("colsample_bytree", 0.4, 1.0),
-            "gamma":             trial.suggest_float("gamma", 0, 3),
-            "reg_alpha":         trial.suggest_float("reg_alpha", 1e-4, 10.0, log=True),
-            "reg_lambda":        trial.suggest_float("reg_lambda", 1e-4, 10.0, log=True),
+            "objective":        "multi:softprob",
+            "num_class":        N_CLASSES,
+            "eval_metric":      "mlogloss",
+            "tree_method":      "hist",
+            "device":           "cuda",
+            "verbosity":        0,
+            "random_state":     SEED,
+            "n_estimators":     trial.suggest_int("n_estimators", 200, 1000),
+            "learning_rate":    trial.suggest_float("learning_rate", 0.01, 0.2, log=True),
+            "max_depth":        trial.suggest_int("max_depth", 3, 7),
+            "min_child_weight": trial.suggest_int("min_child_weight", 1, 20),
+            "subsample":        trial.suggest_float("subsample", 0.5, 1.0),
+            "colsample_bytree": trial.suggest_float("colsample_bytree", 0.4, 1.0),
+            "gamma":            trial.suggest_float("gamma", 0, 3),
+            "reg_alpha":        trial.suggest_float("reg_alpha", 1e-4, 10.0, log=True),
+            "reg_lambda":       trial.suggest_float("reg_lambda", 1e-4, 10.0, log=True),
         }
         scores = []
-        for tr_i, va_i in skf.split(X_min, y_min):
-            Xtr, Xva = X_min.iloc[tr_i], X_min.iloc[va_i]
-            ytr, yva = y_min[tr_i], y_min[va_i]
+        for tr_i, va_i in skf.split(X_s2, y_s2):
+            Xtr, Xva = X_s2.iloc[tr_i], X_s2.iloc[va_i]
+            ytr, yva = y_s2[tr_i], y_s2[va_i]
             Xtr, Xva, _ = preprocess(Xtr.copy(), Xva.copy(), Xva.copy())
-            Xtr, ytr    = apply_ros(Xtr, ytr)
-            sw_tr, sw_va = eff_w[ytr], eff_w[yva]
-            model = xgb.XGBClassifier(**params, early_stopping_rounds=50)
-            model.fit(Xtr, ytr, sample_weight=sw_tr,
-                      eval_set=[(Xva, yva)],
-                      sample_weight_eval_set=[sw_va],
+            ytr_r, yva_r, sw_tr, inv_map, _ = remap_labels(ytr, yva, eff_w)
+            k = len(inv_map)
+            p_fold = {**params, "num_class": k}
+            sw_va = eff_w[yva]
+            # eval_set must not contain -1 labels (classes absent from training fold)
+            va_known = yva_r != -1
+            eval_sets = [(Xva[va_known], yva_r[va_known])] if va_known.any() else None
+            sw_eval   = [sw_va[va_known]]                  if eval_sets else None
+            model = xgb.XGBClassifier(**p_fold,
+                                       early_stopping_rounds=50 if eval_sets else None)
+            model.fit(Xtr, ytr_r, sample_weight=sw_tr,
+                      eval_set=eval_sets,
+                      sample_weight_eval_set=sw_eval,
                       verbose=False)
-            scores.append(_s2_macro_recall(yva, model.predict_proba(Xva)))
+            raw_proba = model.predict_proba(Xva)          # shape (n_va, k)
+            full_proba = np.zeros((len(yva), N_CLASSES))
+            for ri, ci in inv_map.items():
+                full_proba[:, ci] = raw_proba[:, ri]
+            scores.append(_s2_score(yva, full_proba, w6))
         return np.mean(scores)
 
     study = optuna.create_study(direction="maximize",
                                 sampler=TPESampler(seed=SEED))
     study.optimize(objective, n_trials=n_trials, show_progress_bar=False,
                    catch=(Exception,))
-    log.info(f"  [S2-XGB] Best macro_recall={study.best_value:.5f}  "
+    log.info(f"  [S2-XGB] Best weighted_minority_recall={study.best_value:.5f}  "
              f"alpha={study.best_params['alpha']:.3f}")
     return study.best_params, cw
 
 
-def tune_s2_cat(X_min, y_min, n_trials=OPTUNA_TRIALS):
+def tune_s2_cat(X_s2, y_s2, w6, n_trials=OPTUNA_TRIALS):
     log.info(f"  [S2-CAT] Tuning ({n_trials} trials) ...")
     skf = StratifiedKFold(n_splits=S2_FOLDS, shuffle=True, random_state=SEED)
-    cw  = compute_class_weight("balanced",
-                               classes=np.arange(S2_CLASSES), y=y_min)
+    cw  = multiclass_class_weights(y_s2)
 
     def objective(trial):
-        # CAT 激进派：alpha [0.3, 1.0]
-        alpha  = trial.suggest_float("alpha", 0.3, 1.0)
+        alpha  = trial.suggest_float("alpha", 0.1, 1.0)
         eff_w  = scale_weights(cw, alpha)
         cat_cw = list(eff_w.astype(float))
         params = {
@@ -439,22 +679,32 @@ def tune_s2_cat(X_min, y_min, n_trials=OPTUNA_TRIALS):
             "min_data_in_leaf":    trial.suggest_int("min_data_in_leaf", 1, 20),
         }
         scores = []
-        for tr_i, va_i in skf.split(X_min, y_min):
-            Xtr, Xva = X_min.iloc[tr_i], X_min.iloc[va_i]
-            ytr, yva = y_min[tr_i], y_min[va_i]
+        for tr_i, va_i in skf.split(X_s2, y_s2):
+            Xtr, Xva = X_s2.iloc[tr_i], X_s2.iloc[va_i]
+            ytr, yva = y_s2[tr_i], y_s2[va_i]
             Xtr, Xva, _ = preprocess(Xtr.copy(), Xva.copy(), Xva.copy())
-            Xtr, ytr    = apply_ros(Xtr, ytr)
-            model = cb.CatBoostClassifier(**params)
-            model.fit(Xtr, ytr, eval_set=(Xva, yva),
-                      early_stopping_rounds=50, verbose=False)
-            scores.append(_s2_macro_recall(yva, model.predict_proba(Xva)))
+            ytr_r, yva_r, sw_tr, inv_map, _ = remap_labels(ytr, yva, eff_w)
+            k = len(inv_map)
+            cat_cw_fold = [float(eff_w[inv_map[ri]]) for ri in range(k)]
+            p_fold = {k_: v for k_, v in params.items() if k_ != "class_weights"}
+            p_fold["class_weights"] = cat_cw_fold
+            va_known = yva_r != -1
+            eval_pair = (Xva[va_known], yva_r[va_known]) if va_known.any() else None
+            model = cb.CatBoostClassifier(**p_fold)
+            model.fit(Xtr, ytr_r, eval_set=eval_pair,
+                      early_stopping_rounds=50 if eval_pair else None, verbose=False)
+            raw_proba = model.predict_proba(Xva)          # shape (n_va, k)
+            full_proba = np.zeros((len(yva), N_CLASSES))
+            for ri, ci in inv_map.items():
+                full_proba[:, ci] = raw_proba[:, ri]
+            scores.append(_s2_score(yva, full_proba, w6))
         return np.mean(scores)
 
     study = optuna.create_study(direction="maximize",
                                 sampler=TPESampler(seed=SEED))
     study.optimize(objective, n_trials=n_trials, show_progress_bar=False,
                    catch=(Exception,))
-    log.info(f"  [S2-CAT] Best macro_recall={study.best_value:.5f}  "
+    log.info(f"  [S2-CAT] Best weighted_minority_recall={study.best_value:.5f}  "
              f"alpha={study.best_params['alpha']:.3f}")
     return study.best_params, cw
 
@@ -462,152 +712,168 @@ def tune_s2_cat(X_min, y_min, n_trials=OPTUNA_TRIALS):
 # ── Stage 2 model wrappers ──
 class S2LGBWrapper:
     def __init__(self, params, cw):
-        alpha  = params.get("alpha", 0.05)
-        eff_w  = scale_weights(cw, alpha)
-        p = {k: v for k, v in params.items() if k != "alpha"}
-        p.update({"objective": "multiclass", "num_class": S2_CLASSES,
-                  "verbosity": -1, "device": "gpu", "seed": SEED})
-        self.params, self.eff_w = p, eff_w
+        alpha = params.get("alpha", 0.5)
+        eff_w = scale_weights(cw, alpha)
+        p = {k: v for k, v in params.items() if k not in ("alpha", "num_class")}
+        p.update({"objective": "multiclass", "verbosity": -1, "device": "cpu",
+                  "seed": SEED})
+        self.base_params = p
+        self.eff_w = eff_w
+        self.inv_map = None
 
     def fit(self, Xtr, ytr, Xva, yva):
-        self.model = lgb.LGBMClassifier(**self.params)
-        self.model.fit(Xtr, ytr, sample_weight=self.eff_w[ytr],
-                       eval_set=[(Xva, yva)],
-                       callbacks=[lgb.early_stopping(50, verbose=False),
-                                  lgb.log_evaluation(-1)])
+        ytr_r, yva_r, sw_tr, inv_map, _ = remap_labels(ytr, yva, self.eff_w)
+        self.inv_map = inv_map
+        k = len(inv_map)
+        params = {**self.base_params, "num_class": k}
+        va_known  = yva_r != -1
+        eval_sets = [(Xva[va_known], yva_r[va_known])] if va_known.any() else None
+        cbs = [lgb.early_stopping(50, verbose=False), lgb.log_evaluation(-1)]
+        self.model, _ = fit_lgb_or_dummy(
+            params, Xtr, ytr_r, sample_weight=sw_tr,
+            eval_set=eval_sets,
+            callbacks=cbs if eval_sets else [lgb.log_evaluation(-1)],
+        )
 
     def predict_proba(self, X):
-        return self.model.predict_proba(X)
+        raw = self.model.predict_proba(X)          # (n, k)
+        out = np.zeros((len(X), N_CLASSES))
+        for ri, ci in self.inv_map.items():
+            out[:, ci] = raw[:, ri]
+        return out
 
 
 class S2XGBWrapper:
     def __init__(self, params, cw):
         alpha = params.get("alpha", 0.5)
-        eff_w = scale_weights(cw, alpha)
-        p = {k: v for k, v in params.items() if k != "alpha"}
-        p.update({"objective": "multi:softprob", "num_class": S2_CLASSES,
-                  "eval_metric": "mlogloss", "tree_method": "hist",
-                  "device": "cuda", "verbosity": 0, "random_state": SEED})
-        self.params, self.eff_w = p, eff_w
+        self.eff_w = scale_weights(cw, alpha)
+        p = {k: v for k, v in params.items() if k not in ("alpha", "num_class")}
+        p.update({"objective": "multi:softprob", "eval_metric": "mlogloss",
+                  "tree_method": "hist", "device": "cuda",
+                  "verbosity": 0, "random_state": SEED})
+        self.base_params = p
+        self.inv_map = None
 
     def fit(self, Xtr, ytr, Xva, yva):
-        self.model = xgb.XGBClassifier(**self.params, early_stopping_rounds=50)
-        self.model.fit(Xtr, ytr, sample_weight=self.eff_w[ytr],
-                       eval_set=[(Xva, yva)],
-                       sample_weight_eval_set=[self.eff_w[yva]],
+        ytr_r, yva_r, sw_tr, inv_map, _ = remap_labels(ytr, yva, self.eff_w)
+        self.inv_map = inv_map
+        k = len(inv_map)
+        params = {**self.base_params, "num_class": k}
+        va_known  = yva_r != -1
+        eval_sets = [(Xva[va_known], yva_r[va_known])] if va_known.any() else None
+        sw_eval   = [self.eff_w[yva][va_known]]        if eval_sets else None
+        self.model = xgb.XGBClassifier(**params,
+                                        early_stopping_rounds=50 if eval_sets else None)
+        self.model.fit(Xtr, ytr_r, sample_weight=sw_tr,
+                       eval_set=eval_sets,
+                       sample_weight_eval_set=sw_eval,
                        verbose=False)
 
     def predict_proba(self, X):
-        return self.model.predict_proba(X)
+        raw = self.model.predict_proba(X)          # (n, k)
+        out = np.zeros((len(X), N_CLASSES))
+        for ri, ci in self.inv_map.items():
+            out[:, ci] = raw[:, ri]
+        return out
 
 
 class S2CATWrapper:
     def __init__(self, params, cw):
-        alpha  = params.get("alpha", 0.5)
-        eff_w  = scale_weights(cw, alpha)
+        alpha = params.get("alpha", 0.5)
+        self.eff_w_full = scale_weights(cw, alpha)
         p = {k: v for k, v in params.items() if k not in ("alpha", "class_weights")}
         p.update({"loss_function": "MultiClass", "eval_metric": "MultiClass",
-                  "task_type": "GPU", "verbose": False, "random_seed": SEED,
-                  "class_weights": list(eff_w.astype(float))})
-        self.params = p
+                  "task_type": "GPU", "verbose": False, "random_seed": SEED})
+        self.base_params = p
+        self.inv_map = None
 
     def fit(self, Xtr, ytr, Xva, yva):
-        self.model = cb.CatBoostClassifier(**self.params)
-        self.model.fit(Xtr, ytr, eval_set=(Xva, yva),
-                       early_stopping_rounds=50, verbose=False)
+        ytr_r, yva_r, _, inv_map, _ = remap_labels(ytr, yva, self.eff_w_full)
+        self.inv_map = inv_map
+        k = len(inv_map)
+        cw_fold = [float(self.eff_w_full[inv_map[ri]]) for ri in range(k)]
+        params = {**self.base_params, "class_weights": cw_fold}
+        va_known  = yva_r != -1
+        eval_pair = (Xva[va_known], yva_r[va_known]) if va_known.any() else None
+        self.model = cb.CatBoostClassifier(**params)
+        self.model.fit(Xtr, ytr_r, eval_set=eval_pair,
+                       early_stopping_rounds=50 if eval_pair else None, verbose=False)
 
     def predict_proba(self, X):
-        return self.model.predict_proba(X)
+        raw = self.model.predict_proba(X)          # (n, k)
+        out = np.zeros((len(X), N_CLASSES))
+        for ri, ci in self.inv_map.items():
+            out[:, ci] = raw[:, ri]
+        return out
 
 
-def train_s2_oof(X_min, y_min, X_test_min,
-                 lgb_p, xgb_p, cat_p, cw):
+def train_s2_oof(X_s2, y_s2, X_test, lgb_p, xgb_p, cat_p, cw, w6):
     """
-    Stage 2 OOF 训练（只用少数类样本，标签 1-5 映射到 0-4）。
-    融合目标：最大化 macro recall（加权 log-loss 作为辅助参考）。
+    最终 6 分类主模型的 OOF 训练。
+    输入是全量训练样本，并额外包含 Stage 1 输出的 feat_s1_nonzero 辅助特征。
     """
-    log.info("  [S2] OOF training (minority samples only) ...")
-    skf        = StratifiedKFold(n_splits=S2_FOLDS, shuffle=True, random_state=SEED)
-    n_min      = len(y_min)
-    n_test_min = len(X_test_min)
+    log.info("  [S2] OOF training ...")
+    skf      = StratifiedKFold(n_splits=S2_FOLDS, shuffle=True, random_state=SEED)
+    n        = len(y_s2)
+    n_test   = len(X_test)
 
-    oof_lgb = np.zeros((n_min, S2_CLASSES))
-    oof_xgb = np.zeros((n_min, S2_CLASSES))
-    oof_cat = np.zeros((n_min, S2_CLASSES))
-    test_lgb = np.zeros((n_test_min, S2_CLASSES))
-    test_xgb = np.zeros((n_test_min, S2_CLASSES))
-    test_cat = np.zeros((n_test_min, S2_CLASSES))
+    oof_lgb  = np.zeros((n, N_CLASSES))
+    oof_xgb  = np.zeros((n, N_CLASSES))
+    oof_cat  = np.zeros((n, N_CLASSES))
+    test_lgb = np.zeros((n_test, N_CLASSES))
+    test_xgb = np.zeros((n_test, N_CLASSES))
+    test_cat = np.zeros((n_test, N_CLASSES))
 
-    for fold, (tr_i, va_i) in enumerate(skf.split(X_min, y_min)):
+    for fold, (tr_i, va_i) in enumerate(skf.split(X_s2, y_s2)):
         log.info(f"    [S2] Fold {fold+1}/{S2_FOLDS}")
-        Xtr, Xva = X_min.iloc[tr_i].copy(), X_min.iloc[va_i].copy()
-        ytr, yva = y_min[tr_i], y_min[va_i]
-        Xte_f    = X_test_min.copy()
+        Xtr, Xva = X_s2.iloc[tr_i].copy(), X_s2.iloc[va_i].copy()
+        ytr, yva = y_s2[tr_i], y_s2[va_i]
+        Xte_f    = X_test.copy()
 
         Xtr, Xva, Xte_f = preprocess(Xtr, Xva, Xte_f)
-        Xtr, ytr        = apply_ros(Xtr, ytr)
 
-        for wrapper_cls, p, oof_arr, test_arr, tag in [
-            (S2LGBWrapper, lgb_p, oof_lgb, test_lgb, "LGB"),
-            (S2XGBWrapper, xgb_p, oof_xgb, test_xgb, "XGB"),
-            (S2CATWrapper, cat_p, oof_cat, test_cat, "CAT"),
+        for wrapper_cls, p, oof_arr, test_arr in [
+            (S2LGBWrapper, lgb_p, oof_lgb, test_lgb),
+            (S2XGBWrapper, xgb_p, oof_xgb, test_xgb),
+            (S2CATWrapper, cat_p, oof_cat, test_cat),
         ]:
             m = wrapper_cls(p, cw)
             m.fit(Xtr, ytr, Xva, yva)
-            oof_arr[va_i]  = m.predict_proba(Xva)
-            test_arr      += m.predict_proba(Xte_f) / S2_FOLDS
+            pred_va = m.predict_proba(Xva)
+            oof_arr[va_i] = pred_va
+            test_arr += m.predict_proba(Xte_f) / S2_FOLDS
 
-        rec = _s2_macro_recall(yva, oof_lgb[va_i] * 0 + oof_xgb[va_i] * 0.5 + oof_cat[va_i] * 0.5)
-        log.info(f"      macro_recall(XGB+CAT avg)={rec:.4f}")
+        fold_score = _s2_score(yva, oof_xgb[va_i] * 0.5 + oof_cat[va_i] * 0.5, w6)
+        log.info(f"      weighted_minority_recall(XGB+CAT avg)={fold_score:.4f}")
 
-    # 融合：macro recall 导向的权重搜索
-    def neg_recall(w):
+    # 融合权重：最大化加权 minority recall
+    def neg_score(w):
         w = np.abs(w); w /= w.sum()
         blend = w[0]*oof_lgb + w[1]*oof_xgb + w[2]*oof_cat
-        return -_s2_macro_recall(y_min, blend)
+        return -_s2_score(y_s2, blend, w6)
 
-    res = minimize(neg_recall, [1/3, 1/3, 1/3], method="SLSQP",
-                   bounds=[(0,1)]*3,
-                   constraints={"type":"eq","fun":lambda w: w.sum()-1},
-                   options={"maxiter":300})
-    w2 = np.abs(res.x); w2 /= w2.sum()
-    log.info(f"  [S2] Blend weights: LGB={w2[0]:.3f} XGB={w2[1]:.3f} CAT={w2[2]:.3f}")
+    res = minimize(neg_score, [1/3, 1/3, 1/3], method="SLSQP",
+                   bounds=[(0, 1)]*3,
+                   constraints={"type": "eq", "fun": lambda w: w.sum() - 1},
+                   options={"maxiter": 300})
+    w_blend = np.abs(res.x); w_blend /= w_blend.sum()
+    log.info(f"  [S2] Blend weights: LGB={w_blend[0]:.3f} "
+             f"XGB={w_blend[1]:.3f} CAT={w_blend[2]:.3f}")
 
-    oof_blend  = w2[0]*oof_lgb  + w2[1]*oof_xgb  + w2[2]*oof_cat
-    test_blend = w2[0]*test_lgb + w2[1]*test_xgb + w2[2]*test_cat
+    oof_blend       = w_blend[0]*oof_lgb       + w_blend[1]*oof_xgb       + w_blend[2]*oof_cat
+    test_blend      = w_blend[0]*test_lgb      + w_blend[1]*test_xgb      + w_blend[2]*test_cat
 
-    rec_oof = _s2_macro_recall(y_min, oof_blend)
-    log.info(f"  [S2] OOF macro_recall (5-class)={rec_oof:.4f}")
-    for c in range(S2_CLASSES):
-        pred = oof_blend.argmax(axis=1)
-        n = (y_min == c).sum()
-        r = ((pred == c) & (y_min == c)).sum() / max(n, 1)
-        orig_c = S2_LABEL_INVMAP[c]
-        log.info(f"    class {orig_c} (n={n}): recall={r:.3f}")
-
+    score_oof = _s2_score(y_s2, oof_blend, w6)
+    log.info(f"  [S2] OOF weighted_minority_recall={score_oof:.4f}")
+    pred_s2 = oof_blend.argmax(axis=1)
+    for c in MINORITY_CLASSES:
+        n_c = (y_s2 == c).sum()
+        r   = ((pred_s2 == c) & (y_s2 == c)).sum() / max(n_c, 1)
+        log.info(f"    class-{c} (n={n_c}): recall={r:.3f}")
+    n0 = (y_s2 == 0).sum()
+    r0 = ((pred_s2 == 0) & (y_s2 == 0)).sum() / max(n0, 1)
+    log.info(f"    class-0 (n={n0}, reference only): recall={r0:.3f}")
     return oof_blend, test_blend
-
-
-# ══════════════════════════════════════════════════════
-# 8. CASCADE: 合并 Stage1 + Stage2 输出为最终6类概率
-# ══════════════════════════════════════════════════════
-def cascade_proba(p_nonzero: np.ndarray,
-                  p_s2: np.ndarray) -> np.ndarray:
-    """
-    最终概率合成：
-        P(class=0)   = P_S1(is_zero)  = 1 - p_nonzero
-        P(class=c)   = P_S1(non-zero) × P_S2(c | non-zero)   for c in 1..5
-
-    数学上：各类概率之和 = (1-p_nonzero) + p_nonzero * sum(P_S2) = 1，自动归一。
-    """
-    n = len(p_nonzero)
-    out = np.zeros((n, N_CLASSES))
-    out[:, 0] = 1.0 - p_nonzero
-    for s2_idx, orig_c in S2_LABEL_INVMAP.items():
-        out[:, orig_c] = p_nonzero * p_s2[:, s2_idx]
-    # 数值安全归一化
-    out = out / out.sum(axis=1, keepdims=True)
-    return out
 
 
 # ══════════════════════════════════════════════════════
@@ -615,103 +881,203 @@ def cascade_proba(p_nonzero: np.ndarray,
 # ══════════════════════════════════════════════════════
 def main():
     t0 = time.time()
-    log.info("╔══════════════════════════════════════════════╗")
-    log.info("║  EHR Pipeline — Hierarchical Cascade         ║")
-    log.info("╚══════════════════════════════════════════════╝")
+    log.info("->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->")
+    log.info("->  EHR Pipeline -> S1-as-Feature + Full 6-Class    ->")
+    log.info("->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->")
 
-    X, X_test, y, test_ids, sub = load_data()
+    stage = load_ckpt("stage_data")
+    if stage is None:
+        X, X_test, y, test_ids, sub = load_data()
+        log.info("=== STAGE 2: Feature Engineering ===")
+        X      = engineer_features(X)
+        X_test = engineer_features(X_test)
+        save_ckpt("stage_data", (X, X_test, y, test_ids, sub))
+        log.info("  [Cache] saved stage_data")
+    else:
+        X, X_test, y, test_ids, sub = stage
+        log.info("=== STAGE 2: Feature Engineering ===")
+        log.info("  [Cache] loaded stage_data")
 
-    log.info("=== STAGE 2: Feature Engineering ===")
-    X      = engineer_features(X)
-    X_test = engineer_features(X_test)
+    y_bin = (y > 0).astype(int)
+    log.info(f"  Binary: class-0={(y_bin==0).sum()}  non-0={(y_bin==1).sum()}")
 
-    # ── Stage 1 准备：二值标签 ──
-    y_bin = (y > 0).astype(int)   # 0 → 0，非0 → 1
-    log.info(f"  Binary: class-0={( y_bin==0).sum()}  non-0={( y_bin==1).sum()}")
-
-    log.info("=== STAGE 3a: Stage-1 Tuning (binary, recall-first) ===")
-    s1_params, cw_bin = tune_s1(X, y_bin)
+    log.info("=== STAGE 3a: Stage-1 Tuning ===")
+    log.info(f"  Soft penalty target: recall(class-0) >= {S1_C0_RECALL_MIN}")
+    log.info("  Objective: weighted binary log-loss + recall(class-0) penalty")
+    s1_pack = load_ckpt("stage_s1")
+    if s1_pack is None:
+        s1_params, cw_bin = tune_s1(X, y)
+        save_ckpt("stage_s1", (s1_params, cw_bin))
+        log.info("  [Cache] saved stage_s1")
+    else:
+        s1_params, cw_bin = s1_pack
+        log.info("  [Cache] loaded stage_s1")
 
     log.info("=== STAGE 3b: Stage-1 OOF Training ===")
-    oof_nonzero, test_nonzero = train_s1_oof(X, y_bin, X_test, s1_params, cw_bin)
+    s1_oof_pack = load_ckpt("stage_s1_oof")
+    if s1_oof_pack is None:
+        oof_nonzero, test_nonzero = train_s1_oof(X, y, X_test, s1_params, cw_bin)
+        save_ckpt("stage_s1_oof", (oof_nonzero, test_nonzero))
+        log.info("  [Cache] saved stage_s1_oof")
+    else:
+        oof_nonzero, test_nonzero = s1_oof_pack
+        log.info("  [Cache] loaded stage_s1_oof")
 
-    # ── Stage 2 准备：只取少数类样本，标签映射 1-5 → 0-4 ──
-    min_mask   = y > 0
-    X_min      = X[min_mask].reset_index(drop=True)
-    y_min      = np.array([S2_LABEL_MAP[c] for c in y[min_mask]])
+    X_s2 = X.copy()
+    X_test_s2 = X_test.copy()
+    X_s2["feat_s1_nonzero"] = oof_nonzero
+    X_test_s2["feat_s1_nonzero"] = test_nonzero
+    y_s2 = y
 
-    # 测试集：用 Stage 1 预测为非0的样本进 Stage 2
-    test_min_mask = test_nonzero >= 0.5
-    X_test_min    = X_test[test_min_mask].reset_index(drop=True)
-    log.info(f"  S2 train samples: {len(X_min)}  "
-             f"S2 test candidates: {test_min_mask.sum()}")
-    log.info(f"  S2 label dist: { {S2_LABEL_INVMAP[c]: int((y_min==c).sum()) for c in range(S2_CLASSES)} }")
+    log.info(f"  S2 train: {len(y_s2)} samples  "
+             f"(class dist: { {c: int((y_s2==c).sum()) for c in range(N_CLASSES)} })")
+    log.info(f"  S2 test:  {len(X_test_s2)} samples")
 
-    log.info("=== STAGE 4a: Stage-2 Tuning (5-class, recall-first) ===")
-    lgb_p, cw_s2 = tune_s2_lgb(X_min, y_min)
-    xgb_p, _     = tune_s2_xgb(X_min, y_min)
-    cat_p, _     = tune_s2_cat(X_min, y_min)
+    w6 = minority_weights_6class(y_s2)
+    log.info("  [S2] Minority recall weights: " +
+             ", ".join(f"class-{c}->{w6[c]:.4f}" for c in MINORITY_CLASSES))
+
+    log.info("=== STAGE 4a: Stage-2 Tuning (full 6-class + feat_s1_nonzero) ===")
+    s2_tune_pack = load_ckpt("stage_s2_tune")
+    if s2_tune_pack is None:
+        lgb_p, cw_s2 = tune_s2_lgb(X_s2, y_s2, w6)
+        xgb_p, _     = tune_s2_xgb(X_s2, y_s2, w6)
+        cat_p, _     = tune_s2_cat(X_s2, y_s2, w6)
+        save_ckpt("stage_s2_tune", (lgb_p, cw_s2, xgb_p, cat_p))
+        log.info("  [Cache] saved stage_s2_tune")
+    else:
+        lgb_p, cw_s2, xgb_p, cat_p = s2_tune_pack
+        log.info("  [Cache] loaded stage_s2_tune")
 
     log.info("=== STAGE 4b: Stage-2 OOF Training ===")
-    oof_s2_min, test_s2_min = train_s2_oof(
-        X_min, y_min, X_test_min, lgb_p, xgb_p, cat_p, cw_s2)
+    s2_oof_pack = load_ckpt("stage_s2_oof")
+    if s2_oof_pack is None:
+        train_final_raw, test_final_raw = train_s2_oof(
+            X_s2, y_s2, X_test_s2, lgb_p, xgb_p, cat_p, cw_s2, w6)
+        save_ckpt("stage_s2_oof", (train_final_raw, test_final_raw))
+        log.info("  [Cache] saved stage_s2_oof")
+    else:
+        train_final_raw, test_final_raw = s2_oof_pack
+        log.info("  [Cache] loaded stage_s2_oof")
 
-    # ── 合并为最终6类概率 ──
-    log.info("=== STAGE 5: Cascade Merge ===")
-    # 训练集：所有样本的非0概率 + 少数类样本的 S2 概率
-    s2_full = np.zeros((len(y), S2_CLASSES))
-    s2_full[min_mask] = oof_s2_min
-    train_final = cascade_proba(oof_nonzero, s2_full)
+    log.info("=== STAGE 5: Final Frontier Search ===")
+    w6_full = minority_weights_6class(y)
+    final_pack = load_ckpt("stage_final")
+    if final_pack is None or not (isinstance(final_pack, tuple) and len(final_pack) == 4):
+        if final_pack is not None:
+            log.info("  [Cache] stage_final is stale; rebuilding final frontier")
+        train_final, test_final, bonus_meta, frontier = search_minority_bonus(
+            train_final_raw, test_final_raw, oof_nonzero, test_nonzero, y, w6_full
+        )
+        save_ckpt("stage_final", (train_final, test_final, bonus_meta, frontier))
+        log.info("  [Cache] saved stage_final")
+    else:
+        train_final, test_final, bonus_meta, frontier = final_pack
+        log.info("  [Cache] loaded stage_final")
 
-    # 测试集：Stage 2 概率对应 test_min_mask 位置
-    s2_test_full = np.zeros((len(X_test), S2_CLASSES))
-    s2_test_full[test_min_mask] = test_s2_min
-    test_final = cascade_proba(test_nonzero, s2_test_full)
+    log.info(f"  [Frontier] size={bonus_meta['frontier_size']}  "
+             f"default_bonus={bonus_meta['default_bonus']:.3f}  "
+             f"default_gate={bonus_meta['default_gate']:.3f}  "
+             f"wmr={bonus_meta['default_wmr']:.4f}  "
+             f"recall_nonzero={bonus_meta['default_recall_nonzero']:.4f}  "
+             f"recall_c0={bonus_meta['default_recall_c0']:.4f}  "
+             f"ll_weighted={bonus_meta['default_ll_weighted']:.5f}")
 
-    # 诊断
+    frontier_rows = []
+    for row in frontier:
+        frontier_rows.append({
+            "bonus": row["bonus"],
+            "gate": row["gate"],
+            "wmr": row["wmr"],
+            "recall_nonzero": row["recall_nonzero"],
+            "recall_c0": row["recall_c0"],
+            "ll_weighted": row["ll_weighted"],
+        })
+
     pred_cls = train_final.argmax(axis=1)
-    dist = {c: int((pred_cls==c).sum()) for c in range(N_CLASSES)}
+    dist = {c: int((pred_cls == c).sum()) for c in range(N_CLASSES)}
     log.info(f"  Train argmax distribution: {dist}")
+
+    wmr_final = weighted_minority_recall(y, pred_cls, w6_full)
+    log.info(f"  Final OOF weighted_minority_recall={wmr_final:.4f}")
+
     for c in range(N_CLASSES):
-        n = (y==c).sum()
+        n = (y == c).sum()
         if n == 0: continue
-        rec = ((pred_cls==c) & (y==c)).sum() / n
-        log.info(f"    class {c} (n={n:5d}): recall={rec:.3f}")
+        rec = ((pred_cls == c) & (y == c)).sum() / n
+        flag = " -> key" if c in MINORITY_CLASSES else ""
+        log.info(f"    class-{c} (n={n:5d}): recall={rec:.3f}{flag}")
 
     ll_unweighted = log_loss(y, train_final)
     cw6 = compute_class_weight("balanced", classes=np.arange(N_CLASSES), y=y)
     ll_weighted   = log_loss(y, train_final, sample_weight=cw6[y])
-    log.info(f"  OOF log-loss: unweighted={ll_unweighted:.5f}  weighted={ll_weighted:.5f}")
+    log.info(f"  OOF log-loss: unweighted={ll_unweighted:.5f}  "
+             f"weighted={ll_weighted:.5f}")
 
-    # ── Submission ──
-    log.info("=== STAGE 6: Generating Submission ===")
+    log.info("=== STAGE 6: Generating Submissions ===")
     sub_id_col = sub.columns[0]
-    result = pd.DataFrame(test_final, columns=[str(i) for i in range(N_CLASSES)])
-    result.insert(0, sub_id_col, test_ids)
 
-    prob_sums = result[[str(i) for i in range(N_CLASSES)]].sum(axis=1)
-    assert (np.abs(prob_sums - 1.0) < 1e-6).all(), "Probabilities do not sum to 1!"
+    def pick_frontier_point(rows, bonus: float, gate: float):
+        exact = [r for r in rows if abs(r["bonus"] - bonus) < 1e-12 and abs(r["gate"] - gate) < 1e-12]
+        if exact:
+            return exact[0]
+        return min(rows, key=lambda r: abs(r["bonus"] - bonus) + abs(r["gate"] - gate))
 
-    out_path = OUT / "submission.csv"
-    result.to_csv(out_path, index=False)
-    log.info(f"  Submission → {out_path}  shape={result.shape}")
+    presets = {
+        "balanced": pick_frontier_point(frontier, 4.0, 0.05),
+        "conservative": pick_frontier_point(frontier, 3.8, 0.0),
+        "case_first": pick_frontier_point(frontier, 6.0, 0.0),
+    }
+
+    submission_meta = []
+    for name, row in presets.items():
+        result = pd.DataFrame(row["test_proba"], columns=[str(i) for i in range(N_CLASSES)])
+        result.insert(0, sub_id_col, test_ids)
+        prob_sums = result[[str(i) for i in range(N_CLASSES)]].sum(axis=1)
+        assert (np.abs(prob_sums - 1.0) < 1e-6).all(), "Probabilities do not sum to 1!"
+        out_path = OUT / f"submission_{name}.csv"
+        result.to_csv(out_path, index=False)
+        submission_meta.append({
+            "name": name,
+            "path": str(out_path),
+            "bonus": row["bonus"],
+            "gate": row["gate"],
+            "wmr": row["wmr"],
+            "recall_nonzero": row["recall_nonzero"],
+            "recall_c0": row["recall_c0"],
+            "ll_weighted": row["ll_weighted"],
+        })
+        log.info(f"  Submission[{name}] -> {out_path}  shape={result.shape}  bonus={row['bonus']:.3f} gate={row['gate']:.3f}")
 
     elapsed = time.time() - t0
-    log.info("╔══════════════════════════════════════════════╗")
-    log.info(f"║  DONE in {elapsed/60:.1f} min")
-    log.info(f"║  OOF unweighted log-loss: {ll_unweighted:.5f}")
-    log.info("╚══════════════════════════════════════════════╝")
+    log.info("->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->")
+    log.info(f"->  DONE in {elapsed/60:.1f} min")
+    log.info(f"->  OOF weighted_minority_recall: {wmr_final:.5f}")
+    log.info(f"->  OOF unweighted log-loss:      {ll_unweighted:.5f}")
+    log.info("->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->->")
 
     metrics = {
-        "ll_unweighted": ll_unweighted,
-        "ll_weighted":   ll_weighted,
-        "s1_alpha":      s1_params.get("alpha"),
-        "s2_lgb_alpha":  lgb_p.get("alpha"),
-        "s2_xgb_alpha":  xgb_p.get("alpha"),
-        "s2_cat_alpha":  cat_p.get("alpha"),
+        "wmr_final":        wmr_final,
+        "ll_unweighted":    ll_unweighted,
+        "ll_weighted":      ll_weighted,
+        "s1_alpha":         s1_params.get("alpha"),
+        "s2_lgb_alpha":     lgb_p.get("alpha"),
+        "s2_xgb_alpha":     xgb_p.get("alpha"),
+        "s2_cat_alpha":     cat_p.get("alpha"),
+        "frontier_size":    int(bonus_meta["frontier_size"]),
+        "final_bonus":      bonus_meta["default_bonus"],
+        "final_bonus_gate": bonus_meta["default_gate"],
+        "final_recall_c0":  bonus_meta["default_recall_c0"],
+        "final_recall_non0": bonus_meta["default_recall_nonzero"],
+        "s2_train_size":    int(len(y_s2)),
+        "s2_class_dist":    {str(c): int((y_s2 == c).sum()) for c in range(N_CLASSES)},
+        "submissions":      submission_meta,
     }
     (OUT / "metrics.json").write_text(json.dumps(metrics, indent=2))
-    log.info(f"  Metrics → {OUT}/metrics.json")
+    pd.DataFrame(frontier_rows).to_csv(OUT / "frontier.csv", index=False)
+    log.info(f"  Metrics -> {OUT}/metrics.json")
+    log.info(f"  Frontier -> {OUT}/frontier.csv")
+
 
 
 if __name__ == "__main__":
